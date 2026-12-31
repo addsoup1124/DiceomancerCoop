@@ -946,18 +946,34 @@ namespace Diceomancer.Coop.Plugin
                     return EnemySync.ApplyScaleAck(scaleAck);
 
                 case EnemyHpSetAction hpSet:
+                {
                     // **「把这只怪这段血设成这个数」**（谁改谁发，双向）：直接赋值，不比对、不重试。
-                    // 独立 case 标签，同上。
-                    return EnemySync.ApplyHpSet(hpSet);
+                    // 独立 case 标签，同上。r36 诊断：记录接收/应用阶段（本地回声也走这里，标 echo）。
+                    ResolutionTrace.NoteHpReceived("set", hpSet.FromPeer, hpSet.EnemyId, 1);
+                    var hpSetOutcome = EnemySync.ApplyHpSet(hpSet);
+                    ResolutionTrace.NoteHpApplyResult("set", hpSet.FromPeer, hpSet.EnemyId, hpSetOutcome, 1);
+                    return hpSetOutcome;
+                }
 
                 case EnemyHpDeltaAction hpDelta:
+                {
                     // **「这只怪这段掉了 N 点」**：对端本地 `cur − N`，总血 ≤ 0 时调游戏自己的
                     // `CheckDeath()`（M1，见 docs\SYNC2-PLAN.md §4）。
-                    return EnemySync.ApplyHpDelta(hpDelta);
+                    ResolutionTrace.NoteHpReceived("delta", hpDelta.FromPeer, hpDelta.EnemyId, 1);
+                    var hpDeltaOutcome = EnemySync.ApplyHpDelta(hpDelta);
+                    ResolutionTrace.NoteHpApplyResult("delta", hpDelta.FromPeer, hpDelta.EnemyId, hpDeltaOutcome, 1);
+                    return hpDeltaOutcome;
+                }
 
                 case EnemyHpDeltaBatchAction hpBatch:
+                {
                     // 一次伤害事件的多段变化量：一条有序动作里全部应用完再落账（校验和对齐）。
-                    return EnemySync.ApplyHpDeltaBatch(hpBatch);
+                    int hpBatchCount = hpBatch.Sections == null ? 0 : hpBatch.Sections.Length;
+                    ResolutionTrace.NoteHpReceived("deltaBatch", hpBatch.FromPeer, hpBatch.EnemyId, hpBatchCount);
+                    var hpBatchOutcome = EnemySync.ApplyHpDeltaBatch(hpBatch);
+                    ResolutionTrace.NoteHpApplyResult("deltaBatch", hpBatch.FromPeer, hpBatch.EnemyId, hpBatchOutcome, hpBatchCount);
+                    return hpBatchOutcome;
+                }
 
                 case MapTapeAction tape:
                     // 房主的地图磁带到了：装进 RandomTape，之后本地生成全程念磁带。

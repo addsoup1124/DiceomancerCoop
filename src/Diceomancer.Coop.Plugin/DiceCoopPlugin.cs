@@ -823,6 +823,8 @@ namespace Diceomancer.Coop.Plugin
             if (Input.GetKeyDown(CfgSelfTestKey.Value)) SelfTest.Run();
             if (Input.GetKeyDown(CfgAutoPlayKey.Value)) SelfTest.PlayOneCard();
             Safe("DevSkip.Tick", DevSkip.Tick);   // DICE_COOP_DEV=1 时才有：F9 跳关、自动打开游戏自带调试作弊
+            // r36：ResolutionTrace 的过期帧提醒（默认关闭时立即返回；只提醒，不删除/不递减/不取消帧）
+            Safe("ResolutionTrace.Tick", ResolutionTrace.Tick);
             if (Input.GetKeyDown(CfgStatusKey.Value))
                 Log.LogInfo(Runtime?.Describe() ?? "[Coop] 当前没有会话");
 

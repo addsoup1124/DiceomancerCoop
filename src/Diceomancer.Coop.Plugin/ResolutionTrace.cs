@@ -1,50 +1,129 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Text;
 using HarmonyLib;
+using UnityEngine;
 
 namespace Diceomancer.Coop.Plugin
 {
     /// <summary>
-    /// 第二轮架构定案的第一步：**只做诊断、不改同步行为**的 ResolutionTrace。
-    /// 开 DICE_COOP_RESOLUTION_TRACE=1 才启用；日志前缀 `[Coop][追踪]`。
+    /// ResolutionTrace —— **只读诊断**（`DICE_COOP_RESOLUTION_TRACE=1` 才启用；默认关闭时所有 Note 立即返回）。
     ///
-    /// 要回答的三个事实问题（见 docs/ARCH-REVIEW-FOLLOWUP.md / GPT 第二轮回复）：
-    ///  1. 一次 CommandResolveCard 的边界在哪：Execute 开始 → CardResolveAndCardFeedback 完成
-    ///     （正常路径以 `new CommandCardFinish(...)` 为完成标记，它在 await CardResolveAndCardFeedback() 之后）
-    ///     → 反制早退分支（CommandCardFinish 不会构造，这里以 CardBeenCountered 前缀近似关闭）；
-    ///  2. HP 设值 / 伤害批次是否都在该窗口内产生；有没有窗口外的共享写入（骰子、遗物、敌方回合、能力牌）；
-    ///  3. 房主 EnemySync.Tick 的全量快照是否会在窗口内/外发送并与 HP 写入交错（Active 期间禁止覆盖的依据）。
+    /// r36 按 GPT 对 r35 的复审修正了四类问题（全部只影响诊断，不改同步/游戏行为）：
+    ///  1. 不再有 20 秒自动删帧。未知状态只记 `stale_frame_warning`，保留挂起、不递减、不取消。
+    ///  2. 关联靠**对象身份**：
+    ///       - `CommandResolveCard` 实例 → Frame：`Execute` 前缀 `__instance`；
+    ///       - `CommandCardFinish` 实例 → 它所属的 Resolve Frame：构造函数 **Postfix** 的 `__instance`
+    ///         （游戏里只有 `CommandResolveCard.Execute` 一处 `new CommandCardFinish`，按"同一卡牌引用且尚未绑定 Finish"
+    ///         找 Resolve 帧；游戏对象为 null 时退化为取队尾刚插入的那个 Finish 对象）。
+    ///       不再使用 "最新一个等待中的帧"。
+    ///  3. `CommandFinished` 只处理**具体完成的那条命令**：
+    ///       - 实测游戏在 `CommandFinished()` 之前已经把 `_executingCommand = null`（ExecuteNewCommand 内），
+    ///         所以改为在 `LogManager.AddLogByCommandEnd(command, isStart=false)` 前缀捕获命令对象引用
+    ///         （它在 `await Execute()` 返回之后同步调用，早于出队；`isStart=true` 时清掉未消费的身份）。
+    ///       - 完成对象 == 已登记 Finish → finish_complete；== 已登记 Resolve → resolver_complete（无 Finish 则关帧）；
+    ///         其它 → command_finished_other，不改变任何 Frame。
+    ///  4. 清队取消改为**两阶段**：Prefix 只登记队列里的 Finish 对象快照；原方法执行清队后，
+    ///     Postfix 重新检查每个对象是否 "已不在 CommandQueue 且不是 _executingCommand"，确认后才标 Cancelled
+    ///     并记 `cleanup_confirmed`。仍在队列 / 无法确认的保留 Pending，只记 `cleanup_unconfirmed`。
+    ///     正在执行（`_executingCommand`）的 Finish 即使被 `CommandQueue.Clear()` 移出队列也不算取消 —— 它保持 Running，
+    ///     等它自己的 `Execute` 完成后的 `CommandFinished` 收口。
     ///
-    /// 注意：这是近似追踪，不是最终事务。async 方法在 Harmony 上的 Postfix 不代表完成，
-    /// 这里用游戏代码里位于 await 之后的同步调用点（CommandCardFinish 构造）作为完成标记。
+    /// HP drain 证据（r36 新增；全部是记录，不是屏障）：
+    ///   - 生产者租约：`DamageEvents` 的敌人伤害窗口 Prefix/Postfix → hp_writer_open/hp_writer_close；
+    ///     `EnemySync.EmitHpSet` 的设值发送也被记为短暂 writer。
+    ///   - 四个阶段：produced（生成事件、分配 he 编号）→ sent（Sync.Send 返回）→ received（GameActionExecutor 收到）
+    ///     → applied（Apply* 返回的 ExecuteOutcome）。
+    ///   - 帧关闭时 `frame_closed` 带 `frameWritersOpen / activeWriters / pendingSend / pendingApply` 与计数；
+    ///     帧关闭后（没有打开帧时）再出现的 HP 事件记 `hp_event_after_close`；
+    ///     帧已关闭时仍有该帧名下的 writer 才关闭 → `hp_writer_close_after_frame`。
+    ///   - 注意：`pendingSend/pendingApply` 是**本进程**的 produced−sent / received−applied，不是跨机 ACK；
+    ///     ActiveHpWriters 只覆盖已挂接的生产者（敌人伤害窗口 + HP 设值发送），不代表游戏里全部 HP 写入源。
+    ///
+    /// 事件前缀 `[Coop][追踪] ev=… id=… parent=… peer=… t=…`；`enc=node#gen` 只是**本地诊断标签**
+    /// （`EnsureEncounter` 按节点/上一场终止递增），不是最终网络协议的权威 EncounterId。
     /// </summary>
     internal static class ResolutionTrace
     {
         private static bool _enabled;
         private static FieldInfo _cardField;
+        private static FieldInfo _sourceField;
         private static int _nextId;
-        private static readonly List<Frame> _stack = new List<Frame>();
+
+        // 只保留"打开"的帧（按创建顺序）；关闭后的帧进入 _closed 历史，仍保留在身份映射里用于识别迟到事件。
+        private static readonly List<Frame> _open = new List<Frame>();
+        private static readonly List<Frame> _closed = new List<Frame>();
+        private const int ClosedHistoryMax = 64;
+        private static readonly Dictionary<object, Frame> _finishToFrame = new Dictionary<object, Frame>(new RefEq());
+        private static readonly Dictionary<object, Frame> _resolveToFrame = new Dictionary<object, Frame>(new RefEq());
+
         private static int _encounterGen;
         private static int _lastNode = int.MinValue;
-        private static bool _encounterClosed = true;
+        private static bool _hasEncounter;
+        private static bool _encounterEnded;             // Win() 已进入（独立事实）
+        private static bool _encounterCleanupConfirmed;  // 清队 Postfix 已确认（独立事实）
         private static string _encounterLabel = "?";
+
+        private static double _nextStaleCheck;
+        private const double StaleWarnSeconds = 20.0;
+        private const double StaleRewarnSeconds = 60.0;
+
+        // Execute 完成后的命令身份（LogManager.AddLogByCommandEnd(isStart=false) 前缀捕获，CommandFinished 消费）。
+        private static object _pendingExecuted;
+
+        private sealed class RefEq : IEqualityComparer<object>
+        {
+            public new bool Equals(object a, object b) { return ReferenceEquals(a, b); }
+            public int GetHashCode(object o) { return System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o); }
+        }
 
         private sealed class Frame
         {
             public int Id, Parent;
-            public object Card;
-            public string CardName;
+            public object Resolve, Finish, Card;
+            public string CardName = "?";
+            public string Source = "?";
             public double Start;
-            public int HpOps, ControlSends;
+            public int HpOps, HpSet, HpDelta, HpApply, ControlSends;
             public bool FeedbackDone;
-            public bool FinishExecuteStarted;
-            public bool FinishCreated, FinishRunning, FinishCompleted, FinishCancelled;
-            public bool Countered;
+            public bool FinishExecuteStarted, FinishRunning, FinishCompleted, FinishCancelled;
+            public bool ResolveCompleted, Countered, Closed, StaleWarned, CleanupKeepLogged;
+            public double LastStaleWarnAge;
             public string Encounter = "?";
+            public string Terminal = "";
+            public double ClosedAt;
+            public int HpEvents { get { return HpSet + HpDelta; } }
         }
 
-        internal static bool Enabled => _enabled;
+        private sealed class CleanupAttempt
+        {
+            public string Reason = "?";
+            public double Time;
+            public readonly List<object> Finishes = new List<object>();
+        }
+
+        private sealed class WriterLease
+        {
+            public int Id, FrameId, Parent;
+            public string Source = "?";
+            public double OpenedAt;
+        }
+
+        private static readonly List<CleanupAttempt> _cleanupStack = new List<CleanupAttempt>();
+        private static readonly List<WriterLease> _writers = new List<WriterLease>();
+        private static int _nextWriter;
+        private static int _hpNextEvent;
+        private static int _hpProduced, _hpSent, _hpSendFailed, _hpPendingSend;
+        private static int _hpReceived, _hpApplied, _hpRejected, _hpPendingApply;
+        private static int _hpAfterClose;
+        private static int _lastClosedFrameId = -1;
+        private static double _lastClosedAt = -1;
+
+        internal static bool Enabled { get { return _enabled; } }
+
+        // ── 安装 ────────────────────────────────────────────────
 
         internal static void Install(Harmony harmony)
         {
@@ -56,88 +135,96 @@ namespace Diceomancer.Coop.Plugin
                 var asm = StaticReferences.GameAssembly();
                 if (asm == null) return;
                 const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                const BindingFlags AnyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
                 var resolveT = StaticReferences.CommandResolveCardType ?? asm.GetType("Command.CommandResolveCard", false);
                 var finishT = asm.GetType("Command.CommandCardFinish", false);
+                var pchT = asm.GetType("Command.PlayerCommandHandler", false);
+                var logT = asm.GetType("Utilities.LogManager", false);
                 var self = typeof(ResolutionTrace);
+                Func<string, MethodInfo> hook = n => self.GetMethod(n, AnyStatic);
                 int patched = 0;
 
                 if (resolveT != null)
                 {
                     _cardField = resolveT.GetField("_card", Any);
+
                     var valid = resolveT.GetMethod("CheckIsValid", Any, null, Type.EmptyTypes, null);
-                    if (valid != null)
-                    {
-                        harmony.Patch(valid, postfix: new HarmonyMethod(self.GetMethod(nameof(CheckValidPostfix), BindingFlags.NonPublic | BindingFlags.Static)));
-                        patched++;
-                    }
+                    if (valid != null) { harmony.Patch(valid, postfix: new HarmonyMethod(hook(nameof(CheckValidPostfix)))); patched++; }
+
                     var exec = resolveT.GetMethod("Execute", Any, null, Type.EmptyTypes, null);
-                    if (exec != null)
-                    {
-                        harmony.Patch(exec, prefix: new HarmonyMethod(self.GetMethod(nameof(ExecutePrefix), BindingFlags.NonPublic | BindingFlags.Static)));
-                        patched++;
-                    }
+                    if (exec != null) { harmony.Patch(exec, prefix: new HarmonyMethod(hook(nameof(ExecutePrefix)))); patched++; }
+
                     var countered = resolveT.GetMethod("CardBeenCountered", Any, null, Type.EmptyTypes, null);
-                    if (countered != null)
-                    {
-                        harmony.Patch(countered, prefix: new HarmonyMethod(self.GetMethod(nameof(CounteredPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
-                        patched++;
-                    }
+                    if (countered != null) { harmony.Patch(countered, prefix: new HarmonyMethod(hook(nameof(CounteredPrefix)))); patched++; }
                 }
+
                 if (finishT != null)
                 {
+                    // 构造函数 Postfix：拿到"已经创建的 Finish 实例"（__instance），这是 Finish↔Frame 身份映射的根。
+                    ConstructorInfo ctor = null;
                     var ctors = finishT.GetConstructors(Any);
-                    if (ctors.Length > 0)
+                    for (int i = 0; i < ctors.Length; i++)
+                        if (ctor == null || ctors[i].GetParameters().Length >= 1) ctor = ctors[i];
+                    if (ctor != null)
                     {
-                        harmony.Patch(ctors[0], prefix: new HarmonyMethod(self.GetMethod(nameof(FinishCtorPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
+                        harmony.Patch(ctor, postfix: new HarmonyMethod(hook(nameof(FinishCtorPostfix))));
                         patched++;
                     }
+
                     var finishExec = finishT.GetMethod("Execute", Any, null, Type.EmptyTypes, null);
-                    if (finishExec != null)
-                    {
-                        harmony.Patch(finishExec, prefix: new HarmonyMethod(self.GetMethod(nameof(FinishExecutePrefix), BindingFlags.NonPublic | BindingFlags.Static)));
-                        patched++;
-                    }
+                    if (finishExec != null) { harmony.Patch(finishExec, prefix: new HarmonyMethod(hook(nameof(FinishExecutePrefix)))); patched++; }
+
+                    // 清队时游戏对队列里每个命令（含正在执行的）调用 BattleOverImmediateResolve() —— 单独标记，
+                    // 说明这个 Finish 走了"战斗结束立即结算"的替代路径，而不是普通 Execute。
+                    var battleOver = finishT.GetMethod("BattleOverImmediateResolve", Any, null, Type.EmptyTypes, null);
+                    if (battleOver != null) { harmony.Patch(battleOver, prefix: new HarmonyMethod(hook(nameof(BattleOverResolvePrefix)))); patched++; }
                 }
-                // CardManager.CardUsed 对 Casted 牌的最后一步：TriggerManager.AddTrigger("CastCardFinished")
+
+                // CardManager.CardUsed 对 Casted 牌的最后一步 AddTrigger("CastCardFinished") —— 仅是内部里程碑。
                 var triggerBaseT = asm.GetType("Trigger.TriggerBase", false);
                 var triggerMgrT = asm.GetType("Trigger.TriggerManager", false);
                 var addTrigger = triggerBaseT == null ? null : triggerMgrT?.GetMethod("AddTrigger", Any, null, new[] { triggerBaseT }, null);
-                if (addTrigger != null)
+                if (addTrigger != null) { harmony.Patch(addTrigger, prefix: new HarmonyMethod(hook(nameof(TriggerAddPrefix)))); patched++; }
+
+                if (pchT != null)
                 {
-                    harmony.Patch(addTrigger, prefix: new HarmonyMethod(self.GetMethod(nameof(TriggerAddPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
-                    patched++;
+                    // CommandFinished：出队后的收口回调。本身不带命令参数，且此时 _executingCommand 已被置空，
+                    // 因此用 _pendingExecuted（Log 前缀捕获）来知道"刚完成的是哪条命令"。
+                    var finishedM = pchT.GetMethod("CommandFinished", Any, null, Type.EmptyTypes, null);
+                    if (finishedM != null) { harmony.Patch(finishedM, postfix: new HarmonyMethod(hook(nameof(CommandFinishedPostfix)))); patched++; }
+
+                    var boClean = pchT.GetMethod("BattleOverResolveAndCleanAllCommand", Any, null, Type.EmptyTypes, null);
+                    if (boClean != null)
+                    {
+                        harmony.Patch(boClean, prefix: new HarmonyMethod(hook(nameof(CleanupPrefix))), postfix: new HarmonyMethod(hook(nameof(CleanupPostfix))));
+                        patched += 2;
+                    }
+                    var goClean = pchT.GetMethod("GameOverAndCleanAllCommand", Any, null, Type.EmptyTypes, null);
+                    if (goClean != null)
+                    {
+                        harmony.Patch(goClean, prefix: new HarmonyMethod(hook(nameof(CleanupPrefix))), postfix: new HarmonyMethod(hook(nameof(CleanupPostfix))));
+                        patched += 2;
+                    }
                 }
-                // 命令完成的统一同步标记：ExecuteNewCommand 在 await Execute() 之后 → CommandQueue.Remove → CommandFinished
-                var pchT = asm.GetType("Command.PlayerCommandHandler", false);
-                var finishedM = pchT?.GetMethod("CommandFinished", Any, null, Type.EmptyTypes, null);
-                if (finishedM != null)
+
+                // `await _executingCommand.Execute()` 返回后的第一个同步调用：AddLogByCommandEnd(_executingCommand, isStart:false)。
+                // 这时命令对象还活着、还没出队，是身份最可靠的捕获点。
+                if (logT != null)
                 {
-                    harmony.Patch(finishedM, postfix: new HarmonyMethod(self.GetMethod(nameof(CommandFinishedPostfix), BindingFlags.NonPublic | BindingFlags.Static)));
-                    patched++;
+                    MethodInfo logEnd = null;
+                    var methods = logT.GetMethods(Any);
+                    for (int i = 0; i < methods.Length; i++)
+                        if (methods[i].Name == "AddLogByCommandEnd" && methods[i].GetParameters().Length == 2) { logEnd = methods[i]; break; }
+                    if (logEnd != null) { harmony.Patch(logEnd, prefix: new HarmonyMethod(hook(nameof(LogCommandPrefix)))); patched++; }
                 }
-                // 战斗收尾清队列：只取消仍在队列里、尚未执行的 CommandCardFinish（正在执行的保留）
-                var boClean = pchT?.GetMethod("BattleOverResolveAndCleanAllCommand", Any, null, Type.EmptyTypes, null);
-                if (boClean != null)
-                {
-                    harmony.Patch(boClean, prefix: new HarmonyMethod(self.GetMethod(nameof(BattleOverCleanupPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
-                    patched++;
-                }
-                var goClean = pchT?.GetMethod("GameOverAndCleanAllCommand", Any, null, Type.EmptyTypes, null);
-                if (goClean != null)
-                {
-                    harmony.Patch(goClean, prefix: new HarmonyMethod(self.GetMethod(nameof(GameOverCleanupPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
-                    patched++;
-                }
-                // Win() 入口：记录 Encounter 终止时刻；不在这里取消 Finish（等收尾确认）
+
                 var bmT = asm.GetType("Combat.BattleWorld.BattleManager", false);
                 var winM = bmT?.GetMethod("Win", Any, null, Type.EmptyTypes, null);
-                if (winM != null)
-                {
-                    harmony.Patch(winM, prefix: new HarmonyMethod(self.GetMethod(nameof(WinPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
-                    patched++;
-                }
+                if (winM != null) { harmony.Patch(winM, prefix: new HarmonyMethod(hook(nameof(WinPrefix)))); patched++; }
+
                 _enabled = patched > 0;
-                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断）" : "未找到挂点，未启用"));
+                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r36 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断）" : "未找到挂点，未启用"));
             }
             catch (Exception ex)
             {
@@ -146,8 +233,38 @@ namespace Diceomancer.Coop.Plugin
             }
         }
 
-        private static int CurrentId { get { return _stack.Count > 0 ? _stack[_stack.Count - 1].Id : -1; } }
-        private static int CurrentParent { get { return _stack.Count > 0 ? _stack[_stack.Count - 1].Parent : -1; } }
+        // ── 每帧（只做过期提醒；不删除/不递减/不取消任何帧）────────────
+
+        internal static void Tick()
+        {
+            if (!_enabled) return;
+            double now = CoopClock.Seconds;
+            if (now < _nextStaleCheck) return;
+            _nextStaleCheck = now + 0.5;
+            WarnStale(now);
+        }
+
+        private static void WarnStale(double now)
+        {
+            for (int i = 0; i < _open.Count; i++)
+            {
+                var f = _open[i];
+                double age = now - f.Start;
+                if (age <= StaleWarnSeconds) continue;
+                if (f.StaleWarned && age - f.LastStaleWarnAge < StaleRewarnSeconds) continue;
+                f.StaleWarned = true;
+                f.LastStaleWarnAge = age;
+                Emit("stale_frame_warning", f.Id, f.Parent,
+                    "card=" + f.CardName + " enc=" + f.Encounter + " age=" + age.ToString("0.000") +
+                    " state=" + StateOf(f) + " hpOps=" + f.HpOps + " (仍保留：不删除、不递减、不取消)");
+            }
+        }
+
+        // ── 基础 ────────────────────────────────────────────────
+
+        private static Frame TopFrame { get { return _open.Count > 0 ? _open[_open.Count - 1] : null; } }
+        private static int CurrentId { get { var f = TopFrame; return f != null ? f.Id : -1; } }
+        private static int CurrentParent { get { var f = TopFrame; return f != null ? f.Parent : -1; } }
 
         private static void Emit(string ev, int id, int parent, string extra)
         {
@@ -179,76 +296,181 @@ namespace Diceomancer.Coop.Plugin
             return "?";
         }
 
-        // ── 挂点 ──────────────────────────────────────────────
+        private static string SourceOf(object card)
+        {
+            try
+            {
+                if (card == null) return "?";
+                if (_sourceField == null)
+                {
+                    const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                    for (var t = card.GetType(); t != null && _sourceField == null; t = t.BaseType)
+                        _sourceField = t.GetField("cardResolveSource", Any);
+                }
+                var v = _sourceField?.GetValue(card);
+                return v == null ? "?" : v.ToString();
+            }
+            catch { return "?"; }
+        }
+
+        private static string StateOf(Frame f)
+        {
+            if (f == null) return "unmapped";
+            if (f.FinishCancelled) return "finish_cancelled";
+            if (f.FinishCompleted) return "finish_completed";
+            if (f.FinishRunning) return "finish_running";
+            if (f.Finish != null) return "finish_queued";
+            if (f.Countered) return "resolve_countered";
+            if (f.ResolveCompleted) return "resolve_completed_no_finish";
+            return f.FeedbackDone ? "feedback_done" : "resolve_executing";
+        }
+
+        private static string FinishStateOf(Frame f)
+        {
+            if (f == null || f.Finish == null) return "none";
+            if (f.FinishCancelled) return "cancelled";
+            if (f.FinishCompleted) return "completed";
+            if (f.FinishRunning) return "running";
+            if (f.FinishExecuteStarted) return "running";
+            return "queued";
+        }
+
+        private static bool IsFinishType(object cmd)
+        {
+            return cmd != null && string.Equals(cmd.GetType().Name, "CommandCardFinish", StringComparison.Ordinal);
+        }
+
+        private static Frame FrameOfFinish(object finish)
+        {
+            Frame f;
+            if (finish != null && _finishToFrame.TryGetValue(finish, out f)) return f;
+            return null;
+        }
+
+        // ── 挂点 ────────────────────────────────────────────────
 
         private static void CheckValidPostfix(object __instance, bool __result)
         {
             if (!_enabled) return;
-            Emit("check_valid", CurrentId, CurrentParent, "card=" + NameOf(CardOf(__instance)) + " valid=" + (__result ? "1" : "0"));
+            var name = NameOf(CardOf(__instance));
+            Emit("check_valid", CurrentId, CurrentParent, "card=" + name + " valid=" + (__result ? "1" : "0"));
+            // CheckIsValid=false：Execute 不会被调用，因此没有 Frame；只记录跳过，不创建/关闭任何帧。
+            if (!__result) Emit("resolver_skipped", -1, -1, "card=" + name + " reason=CheckIsValid_false");
         }
 
         private static void ExecutePrefix(object __instance)
         {
             if (!_enabled) return;
             EnsureEncounter();
-            // 清理超过 20 秒仍未关的残帧（反制/被跳过/异常路径的近似处理）
             double now = CoopClock.Seconds;
-            for (int i = _stack.Count - 1; i >= 0; i--)
-                if (now - _stack[i].Start > 20.0) _stack.RemoveAt(i);
+            WarnStale(now);
 
             var card = CardOf(__instance);
             var f = new Frame
             {
-                Id = ++_nextId, Parent = CurrentId, Card = card, CardName = NameOf(card), Start = now
-                , Encounter = _encounterLabel
+                Id = ++_nextId,
+                Parent = CurrentId,
+                Resolve = __instance,
+                Card = card,
+                CardName = NameOf(card),
+                Source = SourceOf(card),
+                Start = now,
+                Encounter = _encounterLabel
             };
-            _stack.Add(f);
-            Emit("execute_start", f.Id, f.Parent, "card=" + f.CardName + " enc=" + f.Encounter);
+            _open.Add(f);
+            if (__instance != null) _resolveToFrame[__instance] = f;
+            Emit("execute_start", f.Id, f.Parent, "card=" + f.CardName + " enc=" + f.Encounter + " source=" + f.Source + " open=" + _open.Count);
         }
 
         private static void CounteredPrefix(object __instance)
         {
             if (!_enabled) return;
-            var card = CardOf(__instance);
-            int idx = FindFrame(card);
-            int id = idx >= 0 ? _stack[idx].Id : CurrentId;
-            Emit("countered_start", id, idx >= 0 ? _stack[idx].Parent : CurrentParent,
-                "card=" + NameOf(card) + " enc=" + (idx >= 0 ? _stack[idx].Encounter : _encounterLabel)
-                + (idx >= 0 ? " dur=" + (CoopClock.Seconds - _stack[idx].Start).ToString("0.000") : ""));
-            if (idx >= 0) _stack[idx].Countered = true;   // 不在这里弹出：等 CommandFinished 统一收尾
-        }
-
-        // CommandCardFinish 的构造位于 `await CardResolveAndCardFeedback()` 之后（正常路径的唯一完成标记）
-        private static void FinishCtorPrefix(object[] __args)
-        {
-            if (!_enabled) return;
-            object card = __args != null && __args.Length > 0 ? __args[0] : null;
-            int idx = FindFrame(card);
-            if (idx >= 0)
+            Frame f = null;
+            if (__instance != null) _resolveToFrame.TryGetValue(__instance, out f);
+            if (f != null)
             {
-                var f = _stack[idx];
-                f.FeedbackDone = true;
-                f.FinishCreated = true;
-                Emit("feedback_complete", f.Id, f.Parent,
-                    "card=" + f.CardName + " enc=" + f.Encounter + " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
-                    " hpOps=" + f.HpOps + " controlSends=" + f.ControlSends + " finish=created");
+                f.Countered = true;
+                Emit("countered_start", f.Id, f.Parent, "card=" + f.CardName + " enc=" + f.Encounter + " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") + " (等 CommandFinished 收口)");
             }
             else
             {
-                Emit("feedback_complete", CurrentId, CurrentParent, "card=" + NameOf(card) + " (无对应 execute_start)");
+                Emit("countered_start", CurrentId, CurrentParent, "card=" + NameOf(CardOf(__instance)) + " (无对应 resolve 帧)");
             }
+        }
+
+        // CommandCardFinish 构造函数 **Postfix**：__instance 即刚创建、已 InsertCommand 的 Finish 对象。
+        private static void FinishCtorPostfix(object __instance, object[] __args)
+        {
+            if (!_enabled) return;
+            object card = __args != null && __args.Length > 0 ? __args[0] : null;
+            object finish = __instance;
+            bool viaQueue = false;
+            if (finish == null)
+            {
+                // 退化路径（构造函数的 __instance 不可用）：从玩家命令队列取刚插入的队尾 Finish。
+                finish = LastQueuedFinish();
+                viaQueue = finish != null;
+            }
+            if (finish == null)
+            {
+                Emit("finish_ctor_unmatched", CurrentId, CurrentParent, "card=" + NameOf(card) + " (既无 __instance 也无队尾 Finish)");
+                return;
+            }
+
+            // 只在"同一卡牌引用、还没有绑定 Finish、未被反制"的打开帧里找创建者。
+            // 游戏里 new CommandCardFinish 唯一调用点在 CommandResolveCard.Execute 的 await 之后。
+            Frame owner = null;
+            for (int i = _open.Count - 1; i >= 0; i--)
+            {
+                var f = _open[i];
+                if (f.Finish != null || f.Closed || f.Countered) continue;
+                if (ReferenceEquals(f.Card, card)) { owner = f; break; }
+            }
+            if (owner == null)
+            {
+                Emit("finish_ctor_unmatched", CurrentId, CurrentParent, "card=" + NameOf(card) + " finish=" + ObjId(finish) + " (无未绑定 Finish 的 Resolve 帧)");
+                return;
+            }
+
+            owner.FeedbackDone = true;
+            owner.Finish = finish;
+            _finishToFrame[finish] = owner;
+            Emit("feedback_complete", owner.Id, owner.Parent,
+                "card=" + owner.CardName + " enc=" + owner.Encounter + " source=" + owner.Source +
+                " dur=" + (CoopClock.Seconds - owner.Start).ToString("0.000") +
+                " hpOps=" + owner.HpOps + " controlSends=" + owner.ControlSends +
+                " finish=created finishObj=" + ObjId(finish) + (viaQueue ? " via=queueTail" : ""));
         }
 
         private static void FinishExecutePrefix(object __instance)
         {
             if (!_enabled) return;
-            int idx = FindFeedbackFrame();
-            if (idx >= 0) { _stack[idx].FinishExecuteStarted = true; _stack[idx].FinishRunning = true; }
-            Emit("finish_execute_start", idx >= 0 ? _stack[idx].Id : CurrentId, idx >= 0 ? _stack[idx].Parent : CurrentParent,
-                "card=" + (idx >= 0 ? _stack[idx].CardName : "?") + " enc=" + (idx >= 0 ? _stack[idx].Encounter : _encounterLabel));
+            Frame f = FrameOfFinish(__instance);
+            if (f != null)
+            {
+                f.FinishExecuteStarted = true;
+                f.FinishRunning = true;
+                Emit("finish_execute_start", f.Id, f.Parent,
+                    "card=" + f.CardName + " enc=" + f.Encounter + " finishObj=" + ObjId(__instance) +
+                    (f.Closed ? " frameClosed=1" : "") + " state=" + FinishStateOf(f));
+            }
+            else
+            {
+                Emit("finish_execute_start_unmapped", CurrentId, CurrentParent,
+                    "finishObj=" + ObjId(__instance) + " (未登记的 Finish，不改变任何帧)");
+            }
         }
 
-        // CardManager.CardUsed 对 Casted 牌的最后一步（放牌堆/耗竭等 await 之后）——只是内部里程碑，不是统一完成标记。
+        private static void BattleOverResolvePrefix(object __instance)
+        {
+            if (!_enabled) return;
+            Frame f = FrameOfFinish(__instance);
+            Emit("finish_battleover_resolve", f != null ? f.Id : -1, f != null ? f.Parent : -1,
+                "finishObj=" + ObjId(__instance) + " state=" + (f != null ? StateOf(f) : "unmapped") +
+                (f != null ? " enc=" + f.Encounter : "") + " (战斗结束立即结算的替代路径)");
+        }
+
+        // CardManager.CardUsed 对 Casted 牌的最后一步 —— 只是内部里程碑，不是统一完成标记。
         private static void TriggerAddPrefix(object[] __args)
         {
             if (!_enabled || __args == null || __args.Length == 0 || __args[0] == null) return;
@@ -256,148 +478,532 @@ namespace Diceomancer.Coop.Plugin
             {
                 var trig = __args[0];
                 var tt = trig.GetType();
-                var name = tt.GetField("TriggerName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(trig) as string
-                           ?? tt.GetProperty("TriggerName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(trig) as string;
+                string name = null;
+                try { name = tt.GetField("TriggerName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(trig) as string; } catch { }
+                if (name == null)
+                {
+                    try { name = tt.GetProperty("TriggerName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(trig, null) as string; } catch { }
+                }
                 if (!string.Equals(name, "CastCardFinished", StringComparison.Ordinal)) return;
-                int idx = FindRunningOrFeedbackFrame();
-                Emit("card_used_trigger", idx >= 0 ? _stack[idx].Id : CurrentId, idx >= 0 ? _stack[idx].Parent : CurrentParent,
-                    "card=" + (idx >= 0 ? _stack[idx].CardName : "?") +
-                    " enc=" + (idx >= 0 ? _stack[idx].Encounter : _encounterLabel) +
-                    (idx >= 0 && _stack[idx].FinishRunning ? " finishRunning=1" : ""));
+                Frame f = null;
+                for (int i = _open.Count - 1; i >= 0; i--)
+                    if (_open[i].FinishRunning && !_open[i].FinishCompleted) { f = _open[i]; break; }
+                Emit("card_used_trigger", f != null ? f.Id : CurrentId, f != null ? f.Parent : CurrentParent,
+                    "card=" + (f != null ? f.CardName : "?") + " enc=" + (f != null ? f.Encounter : _encounterLabel) +
+                    (f != null ? " finishObj=" + ObjId(f.Finish) : ""));
             }
             catch { }
         }
 
-        // ExecuteNewCommand 在 await Execute() 完成、CommandQueue.Remove 之后同步调用 CommandFinished()
-        // ——这才是 CommandCardFinish.Execute 异步最终完成的统一标记。
+        // LogManager.AddLogByCommandEnd(command, isStart)：Execute 返回后同步调用。
+        private static void LogCommandPrefix(object[] __args)
+        {
+            if (!_enabled || __args == null || __args.Length < 2) return;
+            try
+            {
+                object cmd = __args[0];
+                bool isStart = __args[1] is bool && (bool)__args[1];
+                NoteCommandLog(cmd, isStart);
+            }
+            catch { }
+        }
+
+        private static void NoteCommandLog(object cmd, bool isStart)
+        {
+            if (!_enabled || cmd == null) return;
+            bool interesting = _finishToFrame.ContainsKey(cmd) || _resolveToFrame.ContainsKey(cmd)
+                               || IsFinishType(cmd) || string.Equals(cmd.GetType().Name, "CommandResolveCard", StringComparison.Ordinal);
+            if (isStart)
+            {
+                if (_pendingExecuted != null)
+                {
+                    Emit("completed_identity_dropped", -1, -1, "type=" + _pendingExecuted.GetType().Name + " (上一条命令的 CommandFinished 未消费)");
+                    _pendingExecuted = null;
+                }
+                if (interesting) Emit("command_exec_begin", CurrentId, CurrentParent, "type=" + cmd.GetType().Name);
+                return;
+            }
+            _pendingExecuted = cmd;
+            if (interesting)
+                Emit("command_exec_returned", CurrentId, CurrentParent,
+                    "type=" + cmd.GetType().Name + " finish=" + (_finishToFrame.ContainsKey(cmd) ? "1" : "0") +
+                    " resolve=" + (_resolveToFrame.ContainsKey(cmd) ? "1" : "0"));
+        }
+
+        // ExecuteNewCommand 在 await Execute() 完成、CommandQueue.Remove 之后同步调用 CommandFinished()（此时 _executingCommand 已为 null）。
+        // 只按捕获到的完成命令身份处理；其它命令不改变任何 Frame。
         private static void CommandFinishedPostfix()
         {
             if (!_enabled) return;
-            for (int i = _stack.Count - 1; i >= 0; i--)
+            object completed = _pendingExecuted;
+            _pendingExecuted = null;
+            if (completed == null)
             {
-                var f = _stack[i];
-                if (f.FinishRunning && !f.FinishCompleted)
+                Emit("command_finished_no_identity", CurrentId, CurrentParent, "note=Execute 未运行(CheckIsValid=false)或无 Log 捕获；不改帧");
+                return;
+            }
+
+            Frame f;
+            if (_finishToFrame.TryGetValue(completed, out f))
+            {
+                if (f.FinishCompleted || f.FinishCancelled || f.Closed)
                 {
-                    f.FinishCompleted = true;
-                    Emit("finish_complete", f.Id, f.Parent,
-                        "card=" + f.CardName + " enc=" + f.Encounter +
-                        " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
-                        " hpOps=" + f.HpOps + " controlSends=" + f.ControlSends);
-                    _stack.RemoveAt(i);
+                    Emit("finish_complete_contradiction", f.Id, f.Parent,
+                        "card=" + f.CardName + " enc=" + f.Encounter + " terminal=" + f.Terminal +
+                        " state=" + StateOf(f) + " (迟到的 Finish 完成，不改终态)");
                     return;
                 }
+                f.FinishCompleted = true;
+                Emit("finish_complete", f.Id, f.Parent,
+                    "card=" + f.CardName + " enc=" + f.Encounter + " source=" + f.Source +
+                    " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
+                    " hpOps=" + f.HpOps + " hpSet=" + f.HpSet + " hpDelta=" + f.HpDelta + " hpApply=" + f.HpApply +
+                    " controlSends=" + f.ControlSends + " finishObj=" + ObjId(completed));
+                CloseFrame(f, "finish_complete");
+                return;
             }
-            // 反制/无 Finish 的来源：CommandResolveCard 命令结束即 resolver 终止
-            for (int i = _stack.Count - 1; i >= 0; i--)
+
+            if (_resolveToFrame.TryGetValue(completed, out f))
             {
-                var f = _stack[i];
-                if (!f.FinishCreated)
+                f.ResolveCompleted = true;
+                if (f.Finish == null)
                 {
                     Emit("resolver_complete_no_finish", f.Id, f.Parent,
-                        "card=" + f.CardName + " enc=" + f.Encounter +
+                        "card=" + f.CardName + " enc=" + f.Encounter + " source=" + f.Source +
                         " countered=" + (f.Countered ? "1" : "0") +
-                        " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000"));
-                    _stack.RemoveAt(i);
-                    return;
+                        " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") + " hpOps=" + f.HpOps);
+                    CloseFrame(f, f.Countered ? "resolver_countered" : "resolver_no_finish");
                 }
+                else
+                {
+                    Emit("resolver_complete_with_finish", f.Id, f.Parent,
+                        "card=" + f.CardName + " enc=" + f.Encounter + " finishState=" + FinishStateOf(f) + " (等 Finish 终态再关帧)");
+                }
+                return;
             }
+
+            Emit("command_finished_other", -1, -1, "type=" + completed.GetType().Name + " (不计入 Resolve/Finish)");
         }
 
         private static void WinPrefix(object __instance)
         {
             if (!_enabled) return;
-            Emit("win_entered", CurrentId, CurrentParent, "enc=" + _encounterLabel + " openFrames=" + _stack.Count);
-            _encounterClosed = true;
+            bool canAttribute = _hasEncounter && _open.Count == 0;
+            Emit("win_entered", CurrentId, CurrentParent,
+                "enc=" + _encounterLabel + " openFrames=" + _open.Count +
+                " attributed=" + (canAttribute ? "1" : "0") + " (不在这里取消 Finish)");
+            // Win() 进入是独立事实；只在当前 encounter 没有未决帧时归属到当前标签。
+            // 若已有新一场的帧打开，这次 Win 无法归属（只记日志），不去误伤新 encounter。
+            if (canAttribute) _encounterEnded = true;
         }
 
-        private static void BattleOverCleanupPrefix(object __instance) { CleanupQueuedFinishes(__instance, "battle_over_cleanup"); }
+        // ── 清队：Prefix 只登记；Postfix 重新检查后确认 ────────────
 
-        private static void GameOverCleanupPrefix(object __instance) { CleanupQueuedFinishes(__instance, "gameover_cleanup"); }
-
-        // 战斗收尾清队列前缀：只把“仍在 CommandQueue 且不是当前执行命令”的 CommandCardFinish 视为
-        // 已确认弃置（Cancelled）；正在执行的 Finish（_executingCommand）保留 Running，必须等它自然完成。
-        private static void CleanupQueuedFinishes(object handler, string reason)
+        private static void CleanupPrefix(object __instance, MethodBase __originalMethod)
         {
-            if (!_enabled || handler == null) return;
+            if (!_enabled) return;
+            string reason = ReasonOf(__originalMethod);
+            var attempt = new CleanupAttempt { Reason = reason, Time = CoopClock.Seconds };
+            _cleanupStack.Add(attempt);
+            try
+            {
+                if (__instance == null) return;
+                const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                var t = __instance.GetType();
+                var q = t.GetField("CommandQueue", Any)?.GetValue(__instance) as IList;
+                var executing = t.GetField("_executingCommand", Any)?.GetValue(__instance);
+                int finishes = 0, queuedUnstarted = 0, running = 0;
+                if (q != null)
+                {
+                    for (int i = 0; i < q.Count; i++)
+                    {
+                        var cmd = q[i];
+                        if (cmd == null || !IsFinishType(cmd)) continue;
+                        finishes++;
+                        attempt.Finishes.Add(cmd);
+                        bool isExec = ReferenceEquals(cmd, executing);
+                        if (isExec) running++; else queuedUnstarted++;
+                        Frame f = FrameOfFinish(cmd);
+                        Emit("cleanup_candidate", f != null ? f.Id : -1, f != null ? f.Parent : -1,
+                            "reason=" + reason + " finishObj=" + ObjId(cmd) + " executing=" + (isExec ? "1" : "0") +
+                            " inQueue=1 state=" + (f != null ? StateOf(f) : "unmapped") +
+                            (f != null ? " enc=" + f.Encounter : ""));
+                    }
+                }
+                Emit("cleanup_begin", CurrentId, CurrentParent,
+                    "reason=" + reason + " finishes=" + finishes + " queuedUnstarted=" + queuedUnstarted +
+                    " running=" + running + " queueLen=" + (q != null ? q.Count : -1) + " enc=" + _encounterLabel);
+            }
+            catch (Exception ex) { Emit("cleanup_error", CurrentId, CurrentParent, "phase=prefix " + ex.Message); }
+        }
+
+        private static void CleanupPostfix(object __instance, MethodBase __originalMethod)
+        {
+            if (!_enabled) return;
+            CleanupAttempt attempt = null;
+            if (_cleanupStack.Count > 0)
+            {
+                attempt = _cleanupStack[_cleanupStack.Count - 1];
+                _cleanupStack.RemoveAt(_cleanupStack.Count - 1);
+            }
+            string reason = attempt != null ? attempt.Reason : ReasonOf(__originalMethod);
+            if (attempt == null || __instance == null)
+            {
+                Emit("cleanup_unconfirmed", CurrentId, CurrentParent, "reason=" + reason + " note=无 Prefix 记录");
+                return;
+            }
             try
             {
                 const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-                var t = handler.GetType();
-                var q = t.GetField("CommandQueue", Any)?.GetValue(handler) as System.Collections.IList;
-                var executing = t.GetField("_executingCommand", Any)?.GetValue(handler);
-                int queuedFinishes = 0, cancelled = 0, runningFinishes = 0;
-                if (q != null)
+                var t = __instance.GetType();
+                var q = t.GetField("CommandQueue", Any)?.GetValue(__instance) as IList;
+                var executing = t.GetField("_executingCommand", Any)?.GetValue(__instance);
+                int cancelled = 0, keepRunning = 0, stillQueued = 0, alreadyTerminal = 0, unmapped = 0;
+
+                for (int k = 0; k < attempt.Finishes.Count; k++)
                 {
-                    foreach (var cmd in q)
+                    object finish = attempt.Finishes[k];
+                    Frame f = FrameOfFinish(finish);
+                    if (f == null) { unmapped++; continue; }               // 未登记的 Finish：不推断它属于哪一帧
+                    if (f.FinishCompleted || f.FinishCancelled || f.Closed) { alreadyTerminal++; continue; }
+
+                    bool inQueue = ContainsRef(q, finish);
+                    bool isExec = ReferenceEquals(finish, executing);
+
+                    if (isExec)
                     {
-                        if (cmd == null || !string.Equals(cmd.GetType().Name, "CommandCardFinish", StringComparison.Ordinal)) continue;
-                        queuedFinishes++;
-                        if (ReferenceEquals(cmd, executing))
+                        // 正在执行的 Finish：即使队列已被 Clear 也不取消，等它自己的 Execute 完成后的 CommandFinished。
+                        keepRunning++;
+                        if (!f.CleanupKeepLogged)
                         {
-                            runningFinishes++;
-                            Emit("finish_keep_running", CurrentId, CurrentParent, "reason=" + reason + " enc=" + _encounterLabel);
-                            continue;
+                            f.CleanupKeepLogged = true;
+                            Emit("finish_keep_running", f.Id, f.Parent,
+                                "card=" + f.CardName + " enc=" + f.Encounter + " reason=" + reason +
+                                " inQueue=" + (inQueue ? "1" : "0") + " executing=1 finishObj=" + ObjId(finish));
                         }
-                        for (int i = 0; i < _stack.Count; i++)
-                        {
-                            var f = _stack[i];
-                            if (f.FinishCreated && !f.FinishRunning && !f.FinishCompleted && !f.FinishCancelled)
-                            {
-                                f.FinishCancelled = true;
-                                Emit("finish_cancelled", f.Id, f.Parent,
-                                    "card=" + f.CardName + " enc=" + f.Encounter + " reason=" + reason +
-                                    " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") + " hpOps=" + f.HpOps);
-                                _stack.RemoveAt(i);
-                                cancelled++;
-                                break;
-                            }
-                        }
+                        continue;
+                    }
+
+                    if (!inQueue)
+                    {
+                        // 后置确认：原方法执行完之后，该 Finish 已不在 CommandQueue，且不是当前执行命令 → 它确实被丢弃。
+                        f.FinishCancelled = true;
+                        Emit("finish_cancelled", f.Id, f.Parent,
+                            "card=" + f.CardName + " enc=" + f.Encounter + " source=" + f.Source + " reason=" + reason +
+                            " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
+                            " hpOps=" + f.HpOps + " confirmed=1 inQueue=0 executing=0" + (f.FinishRunning ? " wasRunning=1" : "") +
+                            " finishObj=" + ObjId(finish));
+                        CloseFrame(f, "finish_cancelled");
+                        cancelled++;
+                    }
+                    else
+                    {
+                        // 清队返回后它居然还在队列里 → 不能当作已丢弃；保持 Pending。
+                        stillQueued++;
+                        Emit("finish_cleanup_unconfirmed", f.Id, f.Parent,
+                            "card=" + f.CardName + " enc=" + f.Encounter + " reason=" + reason +
+                            " inQueue=1 executing=0 finishObj=" + ObjId(finish) + " (保持原状态)");
                     }
                 }
-                Emit(reason, CurrentId, CurrentParent,
-                    "queuedFinishes=" + queuedFinishes + " running=" + runningFinishes + " cancelled=" + cancelled +
-                    " enc=" + _encounterLabel);
-                _encounterClosed = true;
+
+                Emit(stillQueued == 0 ? "cleanup_confirmed" : "cleanup_unconfirmed", CurrentId, CurrentParent,
+                    "reason=" + reason + " observed=" + attempt.Finishes.Count + " cancelled=" + cancelled +
+                    " keepRunning=" + keepRunning + " stillQueued=" + stillQueued + " alreadyTerminal=" + alreadyTerminal +
+                    " unmapped=" + unmapped + " queueLenAfter=" + (q != null ? q.Count : -1) +
+                    " executingIsFinish=" + (IsFinishType(executing) ? "1" : "0") + " enc=" + _encounterLabel +
+                    " openFrames=" + _open.Count);
+
+                if (stillQueued == 0)
+                {
+                    // CleanupConfirmed 是后置事实：原清队方法已经跑完，所有它登记的 Finish 要么已终态、要么被确认丢弃。
+                    _encounterCleanupConfirmed = true;
+                }
             }
-            catch (Exception ex) { Emit("cleanup_error", CurrentId, CurrentParent, ex.Message); }
+            catch (Exception ex) { Emit("cleanup_error", CurrentId, CurrentParent, "phase=postfix " + ex.Message); }
         }
+
+        private static string ReasonOf(MethodBase m)
+        {
+            var n = m != null ? m.Name : "";
+            if (string.Equals(n, "BattleOverResolveAndCleanAllCommand", StringComparison.Ordinal)) return "battle_over_cleanup";
+            if (string.Equals(n, "GameOverAndCleanAllCommand", StringComparison.Ordinal)) return "gameover_cleanup";
+            return n ?? "cleanup";
+        }
+
+        private static bool ContainsRef(IList list, object item)
+        {
+            if (list == null || item == null) return false;
+            for (int i = 0; i < list.Count; i++) if (ReferenceEquals(list[i], item)) return true;
+            return false;
+        }
+
+        private static object LastQueuedFinish()
+        {
+            try
+            {
+                var pchT = StaticReferences.PlayerCommandHandlerType;
+                if (pchT == null) return null;
+                const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                const BindingFlags AnyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                object handler = pchT.GetField("Instance", AnyStatic)?.GetValue(null)
+                                 ?? pchT.GetProperty("Instance", AnyStatic)?.GetValue(null, null);
+                if (handler == null) return null;
+                var q = pchT.GetField("CommandQueue", Any)?.GetValue(handler) as IList;
+                if (q == null) return null;
+                for (int i = q.Count - 1; i >= 0; i--)
+                    if (IsFinishType(q[i])) return q[i];
+            }
+            catch { }
+            return null;
+        }
+
+        private static string ObjId(object o)
+        {
+            try { return o == null ? "null" : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o).ToString("x8"); }
+            catch { return "?"; }
+        }
+
+        // ── 帧关闭 ──────────────────────────────────────────────
+
+        private static void CloseFrame(Frame f, string terminal)
+        {
+            if (f == null || f.Closed) return;
+            f.Closed = true;
+            f.Terminal = terminal;
+            f.ClosedAt = CoopClock.Seconds;
+            _open.Remove(f);
+
+            int under = 0;
+            for (int i = 0; i < _writers.Count; i++)
+            {
+                var w = _writers[i];
+                if (w.FrameId != f.Id) continue;
+                under++;
+                Emit("frame_closed_with_active_writer", f.Id, f.Parent,
+                    "w=" + w.Id + " source=" + w.Source + " writerAge=" + (CoopClock.Seconds - w.OpenedAt).ToString("0.000") +
+                    " (该 writer 开在此帧名下，帧关闭时尚未结束)");
+            }
+
+            if (_closed.Count >= ClosedHistoryMax) _closed.RemoveAt(0);
+            _closed.Add(f);
+            _lastClosedFrameId = f.Id;
+            _lastClosedAt = f.ClosedAt;
+
+            Emit("frame_closed", f.Id, f.Parent,
+                "terminal=" + terminal + " card=" + f.CardName + " enc=" + f.Encounter + " source=" + f.Source +
+                " dur=" + (f.ClosedAt - f.Start).ToString("0.000") +
+                " hpEvents=" + f.HpEvents + " hpSet=" + f.HpSet + " hpDelta=" + f.HpDelta + " hpApply=" + f.HpApply +
+                " controlSends=" + f.ControlSends + " frameWritersOpen=" + under +
+                " activeWriters=" + _writers.Count + " pendingSend=" + _hpPendingSend + " pendingApply=" + _hpPendingApply +
+                " hpAfterCloseSoFar=" + _hpAfterClose + " openFrames=" + _open.Count +
+                " encounterEnded=" + (_encounterEnded ? "1" : "0") + " cleanupConfirmed=" + (_encounterCleanupConfirmed ? "1" : "0"));
+        }
+
+        // ── Encounter 标签（本地诊断用；不是协议 EncounterId）────────
 
         private static void EnsureEncounter()
         {
             int node = -1;
             try { node = PresenceSync.LocalNodeIndex(); } catch { }
-            if (_encounterClosed || node != _lastNode || _encounterLabel == "?")
+
+            bool needNew = !_hasEncounter || node != _lastNode || _encounterEnded || _encounterCleanupConfirmed;
+            if (!needNew) return;
+
+            if (_hasEncounter)
             {
-                _encounterGen++;
-                _lastNode = node;
-                _encounterClosed = false;
-                _encounterLabel = (node >= 0 ? node.ToString() : "?") + "#" + _encounterGen;
+                Emit("encounter_end_state", -1, -1,
+                    "enc=" + _encounterLabel + " ended=" + (_encounterEnded ? "1" : "0") +
+                    " cleanupConfirmed=" + (_encounterCleanupConfirmed ? "1" : "0") +
+                    " openFrames=" + _open.Count + " lastNode=" + _lastNode + " nextNode=" + node);
+            }
+
+            _encounterGen++;
+            _lastNode = node;
+            _hasEncounter = true;
+            _encounterEnded = false;
+            _encounterCleanupConfirmed = false;
+            _encounterLabel = (node >= 0 ? node.ToString() : "?") + "#" + _encounterGen;
+        }
+
+        // ── HP writer 租约（由 DamageEvents / EnemySync 调用；仅诊断计数）────
+
+        internal static void NoteHpWriterOpen(string source)
+        {
+            if (!_enabled) return;
+            try
+            {
+                Frame f = TopFrame;
+                var w = new WriterLease
+                {
+                    Id = ++_nextWriter,
+                    FrameId = f != null ? f.Id : -1,
+                    Parent = f != null ? f.Parent : -1,
+                    Source = source ?? "?",
+                    OpenedAt = CoopClock.Seconds
+                };
+                _writers.Add(w);
+                Emit("hp_writer_open", f != null ? f.Id : -1, f != null ? f.Parent : -1,
+                    "w=" + w.Id + " source=" + w.Source + " frame=" + w.FrameId + " activeWriters=" + _writers.Count);
+            }
+            catch { }
+        }
+
+        internal static void NoteHpWriterClose(string source)
+        {
+            if (!_enabled) return;
+            try
+            {
+                int idx = -1;
+                for (int i = _writers.Count - 1; i >= 0; i--)
+                    if (string.Equals(_writers[i].Source, source, StringComparison.Ordinal)) { idx = i; break; }
+                if (idx < 0)
+                {
+                    Emit("hp_writer_close_unmatched", CurrentId, CurrentParent, "source=" + source + " (没有对应的打开记录)");
+                    return;
+                }
+                var w = _writers[idx];
+                _writers.RemoveAt(idx);
+
+                Frame owner = null;
+                for (int i = 0; i < _open.Count; i++) if (_open[i].Id == w.FrameId) { owner = _open[i]; break; }
+                bool frameStillOpen = w.FrameId < 0 || owner != null;
+                string ev = frameStillOpen ? "hp_writer_close" : "hp_writer_close_after_frame";
+                Emit(ev, owner != null ? owner.Id : w.FrameId, owner != null ? owner.Parent : w.Parent,
+                    "w=" + w.Id + " source=" + w.Source + " frame=" + w.FrameId +
+                    " dur=" + (CoopClock.Seconds - w.OpenedAt).ToString("0.000") +
+                    " frameStillOpen=" + (frameStillOpen ? "1" : "0") + " activeWriters=" + _writers.Count);
+            }
+            catch { }
+        }
+
+        // ── HP 事件四阶段（生成 → 发送 → 接收 → 应用）────────────────
+
+        private static int NoteHpProduced(string kind, string detail)
+        {
+            int he = ++_hpNextEvent;
+            _hpProduced++;
+            _hpPendingSend++;
+            Frame f = TopFrame;
+            if (f != null)
+            {
+                f.HpOps++;
+                if (string.Equals(kind, "set", StringComparison.Ordinal)) f.HpSet++; else f.HpDelta++;
+                Emit("hp_event_produced", f.Id, f.Parent,
+                    "he=" + he + " kind=" + kind + " " + detail + " frame=" + f.Id + " enc=" + f.Encounter +
+                    " pendingSend=" + _hpPendingSend);
+            }
+            else
+            {
+                if (_lastClosedFrameId >= 0)
+                {
+                    _hpAfterClose++;
+                    Emit("hp_event_after_close", -1, -1,
+                        "he=" + he + " kind=" + kind + " " + detail + " lastClosed=" + _lastClosedFrameId +
+                        " closeAge=" + (CoopClock.Seconds - _lastClosedAt).ToString("0.000") +
+                        " afterCloseTotal=" + _hpAfterClose + " pendingSend=" + _hpPendingSend);
+                }
+                else
+                {
+                    Emit("hp_event_produced", -1, -1,
+                        "he=" + he + " kind=" + kind + " " + detail + " frame=-1 pendingSend=" + _hpPendingSend);
+                }
+            }
+            return he;
+        }
+
+        // 生成阶段（由 EnemySync.EmitHpSet / DamageEvents 的伤害批发送调用；返回 he 供 NoteHpSent 使用）
+        internal static int NoteHpSetSent(int enemyId, int section, int value)
+        {
+            if (!_enabled) return -1;
+            int he = NoteHpProduced("set", "enemy=" + enemyId + " section=" + section + " value=" + value);
+            Frame f = TopFrame;
+            Emit("hp_set_sent", f != null ? f.Id : -1, f != null ? f.Parent : -1,
+                "he=" + he + " enemy=" + enemyId + " section=" + section + " value=" + value + (f != null ? "" : " frame=-1"));
+            return he;
+        }
+
+        internal static int NoteHpDeltaBatch(int enemyId, int[] sections, int[] deltas, string cause)
+        {
+            if (!_enabled || sections == null || deltas == null) return -1;
+            var sb = new StringBuilder();
+            int n = Math.Min(sections.Length, deltas.Length);
+            for (int i = 0; i < n; i++)
+            {
+                if (i > 0) sb.Append(';');
+                sb.Append(sections[i]).Append(':').Append(deltas[i]);
+            }
+            int he = NoteHpProduced("deltaBatch", "enemy=" + enemyId + " deltas=" + sb + " cause=" + (cause ?? ""));
+            Frame f = TopFrame;
+            Emit("hp_delta_batch_sent", f != null ? f.Id : -1, f != null ? f.Parent : -1,
+                "he=" + he + " enemy=" + enemyId + " deltas=" + sb + " cause=" + (cause ?? "") + (f != null ? "" : " frame=-1"));
+            return he;
+        }
+
+        // 发送阶段：Sync.Send 的返回结果（true=已本地生效并广播，false=没发出去）。
+        internal static void NoteHpSent(int he, bool ok)
+        {
+            if (!_enabled || he <= 0) return;
+            if (ok)
+            {
+                _hpSent++;
+                if (_hpPendingSend > 0) _hpPendingSend--;
+                Emit("hp_event_sent", CurrentId, CurrentParent, "he=" + he + " ok=1 pendingSend=" + _hpPendingSend + " sentTotal=" + _hpSent);
+            }
+            else
+            {
+                _hpSendFailed++;
+                Emit("hp_send_failed", CurrentId, CurrentParent, "he=" + he + " ok=0 pendingSend=" + _hpPendingSend + " failedTotal=" + _hpSendFailed);
             }
         }
 
-        private static int FindRunningOrFeedbackFrame()
+        // 接收阶段：GameActionExecutor 收到动作（本地回声也走这里，回声单独标 echo=1，不计入远端统计）。
+        internal static void NoteHpReceived(string kind, int fromPeer, int enemyId, int count)
         {
-            for (int i = _stack.Count - 1; i >= 0; i--)
-                if (_stack[i].FinishRunning && !_stack[i].FinishCompleted) return i;
-            return FindFeedbackFrame();
+            if (!_enabled) return;
+            if (fromPeer == DiceCoopPlugin.LocalPeerIndex)
+            {
+                Emit("hp_echo_received", CurrentId, CurrentParent, "kind=" + kind + " enemy=" + enemyId);
+                return;
+            }
+            _hpReceived++;
+            _hpPendingApply++;
+            Emit("hp_event_received", CurrentId, CurrentParent,
+                "kind=" + kind + " from=" + fromPeer + " enemy=" + enemyId + " n=" + count +
+                " pendingApply=" + _hpPendingApply + " receivedTotal=" + _hpReceived + " openFrames=" + _open.Count);
         }
 
-        private static int FindFeedbackFrame()
+        // 应用阶段结束：Apply* 的 ExecuteOutcome（Applied / Discarded / Failed）。
+        internal static void NoteHpApplyResult(string kind, int fromPeer, int enemyId, ExecuteOutcome outcome, int count)
         {
-            for (int i = _stack.Count - 1; i >= 0; i--)
-                if (_stack[i].FeedbackDone && !_stack[i].FinishRunning && !_stack[i].FinishCompleted && !_stack[i].FinishCancelled) return i;
-            return -1;
+            if (!_enabled) return;
+            if (fromPeer == DiceCoopPlugin.LocalPeerIndex)
+            {
+                Emit("hp_echo_result", CurrentId, CurrentParent, "kind=" + kind + " outcome=" + outcome);
+                return;
+            }
+            if (outcome == ExecuteOutcome.Applied)
+            {
+                _hpApplied++;
+                if (_hpPendingApply > 0) _hpPendingApply--;
+            }
+            else _hpRejected++;
+            Frame f = TopFrame;
+            if (f != null && outcome == ExecuteOutcome.Applied) f.HpApply++;
+            Emit("hp_event_applied", CurrentId, CurrentParent,
+                "kind=" + kind + " from=" + fromPeer + " enemy=" + enemyId + " n=" + count + " outcome=" + outcome +
+                " pendingApply=" + _hpPendingApply + " appliedTotal=" + _hpApplied + " rejectedTotal=" + _hpRejected +
+                " openFrames=" + _open.Count);
         }
 
-        private static int FindFrame(object card)
+        // 应用开始（ApplyHpSet / ApplyHpDeltaBatchArray 内部、回声过滤之后）；只记录，不改变行为。
+        internal static void NoteHpApply(string kind, int fromPeer, int enemyId, int count)
         {
-            if (card == null) return -1;
-            for (int i = _stack.Count - 1; i >= 0; i--)
-                if (ReferenceEquals(_stack[i].Card, card)) return i;
-            return -1;
+            if (!_enabled) return;
+            Emit("hp_apply_begin", CurrentId, CurrentParent,
+                "kind=" + kind + " from=" + fromPeer + " enemy=" + enemyId + " n=" + count + " openFrames=" + _open.Count);
         }
 
-        // ── 由同步/请求代码调用的记录点 ─────────────────────────
+        // ── 由同步/请求代码调用的记录点（保持 r35 语义）────────────
 
         internal static void NoteRequest(string what, CommandPlayAction action, bool host)
         {
@@ -408,8 +1014,9 @@ namespace Diceomancer.Coop.Plugin
 
         internal static void NoteControlSend(object action)
         {
-            if (!_enabled || action == null || _stack.Count == 0) return;
-            var f = _stack[_stack.Count - 1];
+            if (!_enabled || action == null) return;
+            Frame f = TopFrame;
+            if (f == null) return;
             f.ControlSends++;
             Emit("control_send_in_resolve", f.Id, f.Parent, "type=" + action.GetType().Name);
         }
@@ -418,39 +1025,7 @@ namespace Diceomancer.Coop.Plugin
         {
             if (!_enabled || act == null) return;
             Emit("host_snapshot_send", CurrentId, CurrentParent,
-                "len=" + (act.Text == null ? 0 : act.Text.Length) + " inResolve=" + (_stack.Count > 0 ? "1" : "0"));
-        }
-
-        internal static void NoteHpDeltaBatch(int enemyId, int[] sections, int[] deltas, string cause)
-        {
-            if (!_enabled || sections == null || deltas == null) return;
-            var f = _stack.Count > 0 ? _stack[_stack.Count - 1] : null;
-            if (f != null) f.HpOps++;
-            var sb = new System.Text.StringBuilder();
-            int n = Math.Min(sections.Length, deltas.Length);
-            for (int i = 0; i < n; i++)
-            {
-                if (i > 0) sb.Append(';');
-                sb.Append(sections[i]).Append(':').Append(deltas[i]);
-            }
-            Emit("hp_delta_batch_sent", f != null ? f.Id : CurrentId, f != null ? f.Parent : CurrentParent,
-                "enemy=" + enemyId + " deltas=" + sb + " cause=" + (cause ?? ""));
-        }
-
-        internal static void NoteHpSetSent(int enemyId, int section, int value)
-        {
-            if (!_enabled) return;
-            var f = _stack.Count > 0 ? _stack[_stack.Count - 1] : null;
-            if (f != null) f.HpOps++;
-            Emit("hp_set_sent", f != null ? f.Id : CurrentId, f != null ? f.Parent : CurrentParent,
-                "enemy=" + enemyId + " section=" + section + " value=" + value);
-        }
-
-        internal static void NoteHpApply(string kind, int fromPeer, int enemyId, int count)
-        {
-            if (!_enabled) return;
-            Emit("hp_apply_in_window", CurrentId, CurrentParent,
-                "kind=" + kind + " from=" + fromPeer + " enemy=" + enemyId + " n=" + count);
+                "len=" + (act.Text == null ? 0 : act.Text.Length) + " inResolve=" + (_open.Count > 0 ? "1" : "0"));
         }
     }
 }

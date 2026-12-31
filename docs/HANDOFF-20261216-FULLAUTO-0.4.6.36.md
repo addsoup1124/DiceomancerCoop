@@ -6,7 +6,9 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **857,088 B / SHA256 `60A3F534A8D321FEAAE473A7F59716A00408A5FB7A9FAB867164EF02474A4D00`**（第 35 轮**诊断构建**，2027-01-01 00:27 双开跑过、已关闭归档；见 §24；含默认关闭的 `ResolutionTrace` 只读诊断，**同步行为未改**；79 tests passed）
+- 当前最新源码构建：`DiceomancerCoop.dll` **871,424 B / SHA256 `6954AFC1119DF12BD582B0924BB076552888D5555578B98E2C8E1CBF26F8DE53`**（第 36 轮**诊断构建**，2027-01-01 00:39–00:43 双开跑过、已关闭归档；见 §25；含默认关闭的 `ResolutionTrace` 只读诊断 r36，**同步行为未改**；79 tests passed）
+  - r36 诊断器按 GPT 复审修正：去掉 20 秒硬删帧、Finish/Resolve 对象身份关联、`CommandFinished` 按具体命令身份处理、清队 Prefix/Postfix 两阶段确认，并新增 HP 事件四阶段/writer 租约记录。实测 57 帧全部闭合、0 误配；首次抓到"Finish 完成后 `CommandTriggeredRelic` 仍在帧外写共享 HP"的反例（见 §25 与 `docs/RESOLUTION-TRACE-FINDINGS.md` 第四次诊断）。
+  - r36 未覆盖（仍需专门样本）：Running-at-cleanup、反制、`CheckIsValid=false`、GameOver 清队、嵌套帧（`parent>=0`）、20 秒过期帧；本轮非 Casted 覆盖到 Copy/Util（非 Spawn/AutoPlay）。
   - 上一个非诊断完整包构建：`ED63BE93…`（第 31 轮，857…→847,360 B；含 HP 有序回退 Control、原子批动作 + 采样前 flush；已打进完整包）。诊断构建 `1C7B439D` / `1DFAAB04` / `17A282A4` / `60A3F534` 都**没有进完整包**。
   - 第 28 轮 `2BC37EA7…`：HP 设值/单段变化量改走有序动作（验证发现单段有序仍会在多段伤害时错位，见 §22.3）
   - 第 26 轮 `6AE0A76D…`：倒下观战看牌库/图鉴的 UI 排队补丁（r26/r27 已跑，钩子安装成功但缺手动点击样本）
@@ -34,7 +36,7 @@
   `485B…` 在 00:49–00:51 验证过快照门；
   79 tests passed。A/B 实例已正常关闭，A 配置已恢复。
 - 当前完整包 `build\dist\DiceomancerCoop-0.4.6.36-full.zip` **已于第 31 轮重打**：1,184,455 B / zip SHA256 `240AA5F81A303E9CC3E4715DBC8F6E6819A7DDFEE433581CB20988C0689813FF`，内含插件 `ED63BE93…` + Core `FB98BE83…`；备份：`build/backups/DiceomancerCoop-0.4.6.36-full.pre-r31-20261231.zip`（第 29 轮包），更早见 §22.7 / §20.7。
-  - **r32–r35 只加诊断（ResolutionTrace，默认关闭），未改同步/未重打 zip**；要出包需等架构改动落地并验证后再打（或单独把诊断开关一起打进包）。
+  - **r32–r36 只加诊断（ResolutionTrace，默认关闭），未改同步/未重打 zip**；要出包需等架构改动落地并验证后再打（或单独把诊断开关一起打进包）。
 - A 配置已恢复正常（`UseSteam=true / SteamMode=GameAppId`）；B 保持 LAN。
   下次测试若临时改 A，测试后仍要恢复 `build\tmp\dualtest-stage1-20261215\diceomancer.coop.cfg.A.before`。
 - 长跑的两个 Diceomancer 进程已正常关闭；下次部署前仍应检查。
@@ -1151,7 +1153,7 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 - r31 最终结果补记：23:32–23:39 共 5 场胜利；A 23:37:33 倒下，B 23:38:59 也倒 → 全灭；全程 `状态不一致=0 / 状态分叉=0`；`已倒下且命令忙=0`（UI 钩子仍无点击样本）。日志 `...-20261231-2332-r31-revert5/`。
 
 ### 24.4 接下来（r35 后的优先顺序）
-1. **r36 只做诊断**：补 Running-at-cleanup、非 Casted（Spawn/Copy/Util）、反制、GameOver 清队、嵌套/连续多帧五类样本；确保 Finish 生命周期闭合且不误取消。可考虑对 `CheckIsValid=false` 也记 `resolver_skipped`。
+1. **r36 只做诊断（已完成，见 §25）**：补 Running-at-cleanup、非 Casted（Spawn/Copy/Util）、反制、GameOver 清队、嵌套/连续多帧五类样本；确保 Finish 生命周期闭合且不误取消。可考虑对 `CheckIsValid=false` 也记 `resolver_skipped`。
 2. 通过后把这些事实写进协议不变量文档（CloseReady / Finish 状态机 / HP drain 定义 / Encounter 终止顺序），再开始 `ResolutionGroup` Shadow 收集器（只收集、不改发送）；按 GPT 顺序：TicketCoordinator → CombatResolutionAction → 收集器化 EnemySync/Active 禁快照覆盖 → EnemyPhaseTicket/ReplicaMode → EncounterJoin/Baseline/Revision → 停旧 HP Control。**当前禁止直接改同步行为**。
 3. 旧账仍挂：DownedUiHooks 手动点击样本；纯变化量进战前暂存样本；状态不一致的显式 EncounterId/心跳改造；3/4 人、Steam 跨机、完整通关；Scarecrow/Construct/Loaded/Summon/能力牌入推演；遗物/抓牌/商店价值决策（DecisionRecord + Shadow Mode，P2）。
 
@@ -1168,3 +1170,46 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 - 仓库内容：`src/Diceomancer.Coop.Core`、`src/Diceomancer.Coop.Plugin`（含 ui PNG、ResolutionTrace.cs 等）、`tests`（79 passed）、`lib/LiteNetLib.dll/xml`（MIT 第三方）、`docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`、`docs/REVIEW-BRIEF.md`、`docs/ARCH-REVIEW-FOLLOWUP.md`、`docs/RESOLUTION-TRACE-FINDINGS.md`、`DESIGN.md`、`README.md`、`VERSION.txt`、`.gitignore`。**不含**游戏文件/反编译/本地化/游戏 DLL/BepInEx 二进制/日志/cfg/存档/截图/zip。未选开源许可证（README 注明公开仅供审阅）。
 - 给 GPT 的关键文档：`README.md` → `docs/REVIEW-BRIEF.md` → `docs/HANDOFF…` §18–§24 → `docs/ARCH-REVIEW-FOLLOWUP.md` → `docs/RESOLUTION-TRACE-FINDINGS.md`（r32/r34/r35 证据与修正后的 CloseReady 讨论）。
 - 维护：以后在干净仓库提交前确认 `git config user.name`/`user.email` 是 addsoup1124 的 noreply；push 用 `git push origin main`（重写历史才用 --force-with-lease）。
+
+## 25. 第 36 轮（2027-01-01 00:39–00:43）：r36 诊断器身份修正 + 双开实测
+
+> 只改诊断器，**不改同步/游戏行为**；`DICE_COOP_RESOLUTION_TRACE=1` 才启用。详细事件、计数与日志片段见 `docs/RESOLUTION-TRACE-FINDINGS.md` 的"第四次诊断（r36…）"。
+
+### 25.1 构建 / 部署 / 现场
+- 插件 `DiceomancerCoop.dll` **871,424 B / `6954AFC1119DF12BD582B0924BB076552888D5555578B98E2C8E1CBF26F8DE53`**（14 个挂点）；Core `FB98BE83…`（144,384 B，未改）；79 tests passed。
+- A/B 两端 `BepInEx\plugins\DiceomancerCoop\DiceomancerCoop.dll` 均已部署并校验同哈希；r35 DLL 备份在 `build/backups/r35-dlls/`。
+- 运行：A(host) 00:39:09 启动、B(client) 00:39:25 启动、00:43:17 两端正常关闭（约 4 分钟，5 场胜利；结束时无残留进程）。
+- 环境：两端都设 `DICE_COOP_AUTO=force`、`DICE_COOP_AUTOSTART=1`、`DICE_COOP_AUTOLINK=1`、`DICE_COOP_AUTO_TRAVEL_CLIENT=1`、`DICE_COOP_RESOLUTION_TRACE=1`、`DICE_COOP_PLAY=2`、`DICE_COOP_ALLOW_DIRECT=1`；A=`DICE_COOP_TAG=A` / `DICE_COOP_SAVE_TAG=R36A`，B=`TAG=B` / `SAVE_TAG=R36B`，直接启动 `Diceomancer.exe`。
+- 证据：`build/incoming/fullauto-0.4.6.36-20270101-0039-r36-lifecycle/`（`A-host.log` 665,707 B、`B-client.log` 814,796 B；未入仓库）。
+- A 配置跑前临时改 LAN（`UseSteam=false / SteamMode=Off`），跑完已从 `build/tmp/dualtest-stage1-20261215/diceomancer.coop.cfg.A.before` 还原为 `UseSteam=true / SteamMode=GameAppId`。
+- 完整包/zip 仍为 r31（插件 `ED63BE93…` + zip `240AA5F8…`）；r32–r36 诊断构建**未打 zip**。
+
+### 25.2 改了什么
+- `ResolutionTrace.cs`（r36 重写）：
+  - 删除 `ExecutePrefix` 的 20 秒硬删除 → `WarnStale`（`Tick` 每 0.5s 节流 + `ExecutePrefix`）只记 `stale_frame_warning`（20s 首次、之后每 60s），帧保留挂起。
+  - 身份映射：`_resolveToFrame[CommandResolveCard]`（Execute 前缀 `__instance`）、`_finishToFrame[CommandCardFinish]`（**构造函数 Postfix `__instance`**，按同卡牌引用 + 未绑定 Finish 的打开帧归属；`__instance` 不可用时取队尾刚插入的 Finish 并标 `via=queueTail`）；`FinishExecutePrefix`/清队/`CommandFinished` 全部用 `__instance`/对象查表。
+  - `CommandFinished` 身份化：**实测 `_executingCommand` 在 `CommandFinished()` 前已被置空**，故在 `LogManager.AddLogByCommandEnd(cmd, isStart=false)` 前缀捕获完成命令引用，`isStart=true` 清残留身份；Postfix 只处理 `_finishToFrame`/`_resolveToFrame` 命中的命令，其它记 `command_finished_other` 不改帧。
+  - 清队 `CleanupPrefix` 只登记队列里的 Finish 对象快照（`cleanup_candidate/cleanup_begin`）；`CleanupPostfix` 重新检查 `not in CommandQueue && not _executingCommand` 才标 `finish_cancelled confirmed=1` 并关帧；`_executingCommand` 记 `finish_keep_running`；只有全部确认才记 `cleanup_confirmed` 并置 `EncounterCleanupConfirmed`。
+  - Encounter：`_encounterEnded`（`WinPrefix`）与 `_encounterCleanupConfirmed`（清队 Postfix）分开置位；`EnsureEncounter` 在下一个 `execute_start` 才换标签，并记 `encounter_end_state ended=… cleanupConfirmed=…`。
+  - HP：`NoteHpWriterOpen/Close`（damage/set 租约）、`NoteHpProduced`（`hp_event_produced` / 无打开帧时 `hp_event_after_close`）、`NoteHpSent`、`NoteHpReceived`、`NoteHpApplyResult`；`frame_closed` 带 writer/pending/after-close 汇总。
+  - `NoteControlSend` 不再对无帧的 Control 发送记账；`NoteHpSetSent/NoteHpDeltaBatch` 改为返回 `he` 编号。
+- `DamageEvents.cs`：敌人伤害窗口 Prefix（`SnapshotSections` 成功后）`NoteHpWriterOpen("damage")`、Postfix finally `NoteHpWriterClose("damage")`（`Snap.TraceWriter` 配对）；`NoteHpDeltaBatch` 返回 `he`，`Sync.Send` 返回后 `NoteHpSent(he, ok)`。未改伤害计算/发送通道/时机。
+- `EnemySync.cs`：`EmitHpSet` 用 `NoteHpWriterOpen("set")`/`try-finally` 包住 `NoteHpSetSent → Sync.Send → NoteHpSent`；`ApplyHpSet`/`ApplyHpDeltaBatchArray` 的 `NoteHpApply` 保留为 `hp_apply_begin`。未改应用逻辑。
+- `GameAdapterBridge.cs`：`EnemyHpSetAction` / `EnemyHpDeltaAction` / `EnemyHpDeltaBatchAction` 三个 case 调 `NoteHpReceived` → 原 `EnemySync.Apply*` → `NoteHpApplyResult`，返回值不变。
+- `DiceCoopPlugin.cs`：`RunFrame` 增加 `Safe("ResolutionTrace.Tick", ResolutionTrace.Tick)`（关闭时立即返回）。
+
+### 25.3 实测结果
+- 计数：A `execute_start=23 / feedback_complete=23 / finish_execute_start=22 / finish_complete=22 / finish_cancelled=1 / finish_keep_running=0 / win_entered=5 / cleanup_begin=5 / cleanup_confirmed=5 / command_finished_other=380 / frame_closed=23`；B `34 / 34 / 31 / 31 / 3 / 0 / 5 / 5 / 5 / 455 / 34`。全部 57 帧闭合；`finishObj` 创建时与后续事件逐一相同（0 mismatch）；`finish_ctor_unmatched=0`、`finish_execute_start_unmapped=0`、`finish_complete_contradiction=0`、`stale_frame_warning=0`。
+- 清队 4 次取消（A：`id=14 BentDriedFish enc=9000#4 source=Util`；B：`id=2/4/9 Strike enc=5000#1、5004#2、1002#3`，Casted）全部走 `cleanup_begin finishes=1 queuedUnstarted=1 running=0 → finish_battleover_resolve → finish_cancelled confirmed=1 inQueue=0 executing=0 → cleanup_confirmed observed=1 cancelled=1 stillQueued=0 queueLenAfter=0`。`cleanup_unconfirmed=0`、`cleanup_error=0`、`finish_keep_running=0`。
+- `CommandFinished` 身份化：B 有 6 次 `CommandTriggeredRelic` 在其他命令完成时仍有 Resolve 帧打开（帧 7/12/17/22/27/32，Finish 为 queued），均未误关，随后各自正常 `finish_complete`（例：帧 7 `Pipe` 80.586→81.446）。
+- 非 Casted：A `BentDriedFish(Util)` 被清队取消（同一路径 `feedback_complete → finish created → finish_cancelled`）；B `Ponder(Copy)` 帧 26、`BentDriedFish(Util)` 帧 34 均经 `resolver_complete_with_finish → finish_execute_start → finish_complete` 关闭。`Spawn/AutoPlay` 未出现。
+- HP：A `produced 15 + after_close 8 = sent 23`、B `produced 26 + after_close 46 = sent 72`；两端 `hp_send_failed=0`、echo 对等、远端 `received=applied`（A 72、B 23）；writer 开=关（A 38/38、B 109/109）；57 个 `frame_closed` 当时均为 `frameWritersOpen=0、activeWriters=0、pendingSend=0、pendingApply=0`。
+- **关键反例**：B 有 18 个 `hp_event_after_close` 在帧关闭后 1 秒内出现（`closeAge=0.067–0.606s`；17 个 deltaBatch + 1 个 set），其后紧跟完成的命令全部是 `CommandTriggeredRelic`（例：帧 5 于 t=78.325 `finish_complete`；t=78.391 writer 以 frame=-1 打开；t=78.392 `hp_event_after_close he=20 kind=deltaBatch` 并发送；t=78.442 `command_finished_other type=CommandTriggeredRelic`）。⇒ Finish 终态不是 HP drain 屏障，`AllFinishTokensTerminal` 单独不足以保证外层操作的所有共享写入结束。
+- 残留联机：A 00:40:16.828 一次 `状态不一致 @动作 #4`（本地 `敌=1:20/62` vs 对方 `敌=1:16/62`，连续 1/2 次，无分叉）；B 无。已知 HP/校验时点残余，未改。
+- 未覆盖：Running-at-cleanup、反制、`CheckIsValid=false`、GameOver 清队、嵌套帧（`parent>=0` 为 0）、20 秒过期帧、Spawn/AutoPlay 来源。**仍不宣布协议不变量定案，不开始正式 ResolutionGroup/Ticket。**
+
+### 25.4 下一步（r37，仍先诊断）
+1. 定义**外层操作作用域**：一笔根出牌操作的全部共享写入生产者（含其 Finish 之后的 `CommandTriggeredRelic`/子解析），在作用域边界而非 Finish 边界统计 `ActiveHpWriters/PendingHpEvents`，并让 `hp_event_after_close` 能归属到该作用域；证明"作用域内不再有 producer lease 打开、且当前无 pending"后再讨论 CloseReady。
+2. 专门样本补齐：Running-at-cleanup（清队时 Finish 正在执行）、反制（无 Finish 的 Resolver）、`CheckIsValid=false`（`resolver_skipped`）、GameOver 清队路径、真正嵌套（`parent>=0`）、>20s 未关帧（验证只提醒不改状态）。
+3. 以上通过后才把事实写进协议不变量文档，再开始 `ResolutionGroup` Shadow 收集器（只收集、不改发送）。
+4. 旧账不变：完整包重打、3/4 人/Steam 跨机、显式 EncounterId/Revision 根治状态不一致、地图/奖励/商店决策等。

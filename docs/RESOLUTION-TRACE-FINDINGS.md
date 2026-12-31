@@ -172,3 +172,118 @@ B 第三张 Strike（击杀最后敌人）：
 - Kill shot：`battle_over_cleanup` 确认丢弃排队 Finish → `finish_cancelled`；而非无条件在 Win 时清零；Running 保留；Unknown 不取消。
 - 注意 Encounter 触发顺序：清队确认可能在 `Win()` 之前，EncounterEnded/CleanupConfirmed 需要允许这种实际顺序（两条件最终都成立即可）。
 - 余下待验证：Running-at-cleanup、非 Casted/嵌套/反制/GameOver；r35 通过前不开始正式收集器，本文件只记录诊断结果。
+
+---
+
+# 第四次诊断（r36，2027-01-01 00:39–00:43）：身份关联 + 清队后置确认 + HP 阶段追踪
+
+**目的**：按 GPT 对 r35 的复审先修诊断器（仍是只读、默认关闭、不改同步行为），再验证正常/取消/Util/Copy + HP 阶段。
+**构建**：插件 `6954AFC1119DF12BD582B0924BB076552888D5555578B98E2C8E1CBF26F8DE53`（871,424 B；**14 个挂点**）+ Core `FB98BE8380BC4F548DFF0B3978C231CDBD367C61C03408F7F74E49C91E77A744`（未变）；79 tests passed。
+**运行**：A(host) 00:39:09 启动、B(client) 00:39:25 启动、00:43:17 两端正常关闭（约 4 分钟）。A 临时改 LAN，跑完已从
+`build/tmp/dualtest-stage1-20261215/diceomancer.coop.cfg.A.before` 还原为 `UseSteam=true / SteamMode=GameAppId`；两端均无残留进程。
+**环境变量（两端相同，除 TAG/SAVE_TAG）**：`DICE_COOP_AUTO=force`、`DICE_COOP_AUTOSTART=1`、`DICE_COOP_AUTOLINK=1`、
+`DICE_COOP_AUTO_TRAVEL_CLIENT=1`、`DICE_COOP_RESOLUTION_TRACE=1`、`DICE_COOP_PLAY=2`、`DICE_COOP_ALLOW_DIRECT=1`；A=`TAG=A / SAVE_TAG=R36A`，B=`TAG=B / SAVE_TAG=R36B`。
+**证据**：`build/incoming/fullauto-0.4.6.36-20270101-0039-r36-lifecycle/`（`A-host.log` 665,707 B SHA256 `D818D85A…`；`B-client.log` 814,796 B SHA256 `DACBBCBA…`；未入仓库）。
+
+## r36 对诊断器的四项修正（对应 GPT 复审 §二.1–4）
+
+1. **不再有 20 秒自动删帧**：`ExecutePrefix` 的硬删除已删除；改为 `ResolutionTrace.Tick()`（由 `DiceCoopPlugin.RunFrame` 调用，
+   0.5 秒节流）与 `ExecutePrefix` 里调用 `WarnStale`：帧超过 20 秒只记一次 `stale_frame_warning`（之后每 60 秒再提醒），
+   **不删除、不递减、不取消**，帧继续挂在 `_open` 里等待真实终态或直到进程退出。
+2. **Finish ↔ Frame 严格 1:1（对象身份）**：
+   - `CommandResolveCard` 实例 → Frame：`Execute` 前缀的 `__instance`；
+   - `CommandCardFinish` 实例 → Frame：**构造函数 Postfix 的 `__instance`**（游戏里只有 `CommandResolveCard.Execute` 一处
+     `new CommandCardFinish`；仅匹配"同一卡牌引用、尚未绑定 Finish、未被反制"的打开帧；`__instance` 不可用时退化为取队列尾刚插入的 Finish，日志标 `via=queueTail`）；
+   - `FinishExecutePrefix` 用 `__instance` 查 `_finishToFrame`，不再用 `FindFeedbackFrame()`/"最新等待帧"；
+   - 清队用 `_finishToFrame[finishObj]` 找帧，不再"遍历队列 Finish、配第一个符合条件帧"。
+   - 实测：A 23 帧、B 34 帧全部在 `feedback_complete` 时就记下 `finishObj`；随后同一帧的 `finish_execute_start` / `finish_complete` /
+     `finish_cancelled` 的 `finishObj` 与创建时**逐一相同（57/57，0 mismatch）**；`finish_ctor_unmatched=0`、`finish_execute_start_unmapped=0`。
+3. **`CommandFinished` 只处理具体完成命令的身份**：
+   - **源码事实修正**：`ExecuteNewCommand` 在 `CommandQueue.Remove` 之后、调用 `CommandFinished()` **之前**已经执行 `_executingCommand = null`，
+     所以在 `CommandFinished` 前缀读 `_executingCommand` 拿不到命令。r36 改为在 `LogManager.AddLogByCommandEnd(command, isStart=false)`
+     前缀捕获命令对象引用（它紧跟 `await _executingCommand.Execute()` 返回同步调用；`isStart=true` 时清掉上一条未消费的身份并记 `completed_identity_dropped`）。
+   - `CommandFinished` Postfix：完成对象 ∈ `_finishToFrame` → `finish_complete`；∈ `_resolveToFrame` → `resolver_complete_with_finish`（等 Finish）
+     或 `resolver_complete_no_finish`（无 Finish，关帧）；其它 → `command_finished_other`，**不改变任何 Frame**。
+   - 实测：A `command_finished_other=380`、B `455`；其中 B 有 **6 次 `CommandTriggeredRelic` 在其他命令完成时，仍有 Resolve 帧打开**
+     （帧 7/12/17/22/27/32，当时 Finish 为 queued），这些帧都没有被误关，随后各自经 `finish_complete` 正常关闭（例：帧 7 `Pipe` 80.586→81.446）。
+     `command_finished_no_identity=0`、`finish_complete_contradiction=0`。
+4. **清队 Prefix/Postfix 双阶段**：
+   - Prefix 只快照 `CommandQueue` 里所有 `CommandCardFinish` 对象（`cleanup_candidate` 记 `finishObj/executing/inQueue/state`）并记 `cleanup_begin`；
+   - 原方法（`BattleOverResolveAndCleanAllCommand` / `GameOverAndCleanAllCommand`）执行完后，Postfix 重新检查：**不在队列且不是 `_executingCommand`**
+     才 `finish_cancelled … confirmed=1 inQueue=0 executing=0` 并关帧；仍在队列只记 `finish_cleanup_unconfirmed` 保持 Pending；
+     正在执行的记 `finish_keep_running`（即使已被 `Clear` 移出队列也不取消）；全部登记对象确认完才记 `cleanup_confirmed` 并置位 `EncounterCleanupConfirmed`。
+   - 实测 4 次取消：A 1 次（`id=14 BentDriedFish enc=9000#4 source=Util`，t=155.060）；B 3 次（`id=2/4/9 Strike enc=5000#1、5004#2、1002#3`，Casted）。
+     4 次都是 `cleanup_begin finishes=1 queuedUnstarted=1 running=0` → 游戏对队列 Finish 调 `finish_battleover_resolve` → `finish_cancelled confirmed=1`
+     → `cleanup_confirmed observed=1 cancelled=1 stillQueued=0 queueLenAfter=0`。`finish_keep_running=0`、`cleanup_unconfirmed=0`、`cleanup_error=0`。
+
+## r36 计数（两端）
+
+| 事件 | A(host) | B(client) |
+|---|---|---|
+| execute_start | 23 | 34 |
+| feedback_complete（finish created） | 23 | 34 |
+| finish_execute_start | 22 | 31 |
+| finish_complete | 22 | 31 |
+| finish_cancelled（confirmed=1） | 1 | 3 |
+| finish_keep_running | 0 | 0 |
+| resolver_complete_with_finish | 23 | 34 |
+| resolver_complete_no_finish | 0 | 0 |
+| finish_battleover_resolve | 1 | 3 |
+| win_entered | 5 | 5 |
+| cleanup_begin / cleanup_confirmed | 5 / 5 | 5 / 5 |
+| command_finished_other | 380 | 455 |
+| frame_closed | 23 | 34 |
+| stale_frame_warning | 0 | 0 |
+
+- 全部 57 帧都闭合：A `finish_complete=22 + finish_cancelled=1`；B `31 + 3`；结束时无未关帧。
+- 来源分类（`execute_start` 的 `source=`）：A `Casted=22 + Util=1`；B `Casted=32 + Copy=1 + Util=1`。
+  **非 Casted 样本已出现**：A 的 `BentDriedFish(Util)` 走 `feedback_complete → finish created → finish_cancelled（清队确认）`；
+  B 的 `Ponder(Copy)` 与 `BentDriedFish(Util)` 走 `feedback_complete → resolver_complete_with_finish → finish_execute_start → finish_complete`
+  （帧 26/34，`hpEvents` 分别为 0/1）。⇒ 非 Casted 来源同样会创建 `CommandCardFinish`，统一身份路径可覆盖它；`Spawn/AutoPlay` 本轮未出现。
+- 连续帧：A/B 各 23/34 个**顺序**帧，关联全部正确。**嵌套帧没有出现**：`execute_start` 中 `parent>=0` 为 0（Copy 的帧 26 也是 `parent=-1`，即原帧已关闭后才开始）。
+- 反制、`CheckIsValid=false`、Running-at-cleanup、GameOver 清队、20 秒过期帧本轮都**没有出现**（`countered_start=0`、`resolver_skipped=0`、`finish_keep_running=0`、`gameover_cleanup=0`、`stale_frame_warning=0`），仍需专门样本。
+
+## HP 阶段与 drain 证据（r36 新增）
+
+新增记录点：
+- **writer 租约**：`DamageEvents` 敌人伤害窗口 Prefix/Postfix → `hp_writer_open/hp_writer_close source=damage`（只在敌人且快照成功时登记，
+  用 `Snap.TraceWriter` 与 Prefix/Postfix 配对）；`EnemySync.EmitHpSet` 的设值发送 → `source=set` 的短租约。
+- **四个阶段**：`hp_event_produced`（分配本地 `he=` 编号；若当前没有打开帧且此前有帧关闭，改记 `hp_event_after_close lastClosed=… closeAge=…`）
+  → `hp_event_sent`（`Sync.Send` 返回，`ok=1`；失败记 `hp_send_failed`；本地回声走 `hp_echo_received / hp_echo_result`，不计入远端统计）
+  → `hp_event_received`（`GameActionExecutor.Execute` 的 HP case，远端非回声）
+  → `hp_event_applied`（`ApplyHpSet/ApplyHpDelta*/ApplyHpDeltaBatch` 返回的 `ExecuteOutcome`）。`hp_apply_begin` 是原有"开始应用"点。
+- `frame_closed` 带 `frameWritersOpen / activeWriters / pendingSend / pendingApply / hpAfterCloseSoFar`；帧关闭时若仍有该帧名下 writer 才关闭 →
+  `hp_writer_close_after_frame` 与 `frame_closed_with_active_writer`。
+
+实测：
+- 两端都**守恒**：A `produced(15)+after_close(8)=23 = sent(23)`、`failed=0`、`echo_received=echo_result=23`、远端 `received=applied=72`；
+  B `produced(26)+after_close(46)=72 = sent(72)`、`failed=0`、`echo=72`、远端 `received=applied=23`。跨端吻合：A 发出的 23 条正是 B 收到的 23 条，
+  B 发出的 72 条正是 A 收到的 72 条。writer 租约两端均开=关（A 38/38，B 109/109），无 `hp_writer_close_after_frame`。
+- **全部 57 个 `frame_closed` 当时**：`frameWritersOpen=0、activeWriters=0、pendingSend=0、pendingApply=0`。
+- **但 Finish 终态 ≠ 该次出牌的 HP 写入全部结束（关键反例）**：B 有 **18 个 `hp_event_after_close` 发生在 frame 关闭后 1 秒内**
+  （`closeAge=0.067–0.606 s`；17 个 `deltaBatch` + 1 个 `set`），且它们**后面紧跟着完成的命令全部是 `CommandTriggeredRelic`**。例：
+  ```
+  [t=78.325] finish_complete id=5 card=Strike（CommandFinished，帧关闭）
+  [t=78.391] hp_writer_open  w=25 source=damage frame=-1
+  [t=78.392] hp_event_after_close he=20 kind=deltaBatch enemy=1 deltas=0:3 cause=TakeDamage closeAge=0.067
+  [t=78.392] hp_delta_batch_sent he=20 → hp_echo_received → hp_event_sent
+  [t=78.442] command_finished_other type=CommandTriggeredRelic
+  ```
+  ⇒ 一张牌打完后，**触发型遗物**会作为后续 `CommandTriggeredRelic` 命令继续产生共享 HP 事件（帧已关、`activeWriters=0`，
+  但新的 writer 随后才打开）。所以"某个 Finish 结束时 activeWriters==0"只是**那个瞬间**没有打开的生产者；不能证明外层操作没有更多写入。
+  CloseReady 里的 `OuterOperationCompleted` 必须把这类后续触发命令算进同一个外层操作，或由作用域级 drain 门（整笔操作的所有 producer lease 都关闭、
+  且提交前不允许新 lease 打开）来保证；单看 `AllFinishTokensTerminal` 不够。A 侧 `closeAge<1s` 为 0（其余 after_close：1–10 秒 2 个、≥10 秒 6 个，
+  多为下一场开战前的初始化/敌方回合，不代表同一次出牌延迟）；B 侧 ≥10 秒 27 个、1–10 秒 1 个。因此 after_close 需按 `closeAge` 区分
+  "同一操作内的迟到写入"与"下一场战斗初始化"。
+- `pendingSend/pendingApply` 是**本进程**的 produced−sent / received−applied，不是跨机 ACK；`ActiveHpWriters` 只覆盖已挂接的
+  敌人伤害窗口和 HP 设值发送，不代表游戏里全部共享 HP 写入源（如敌方回合、遗物触发里的其它路径要靠这些入口被挂到才会计数）。
+
+## 残留与结论
+
+- **诊断器修正已验证**：r36 拿到 0 unmapped、0 contradiction、0 误关；Finish 对象身份与帧一一对应；清队取消全部是后置确认的；非 Casted（Copy/Util）也走同一路径。
+- **残留联机问题**：A 在 00:40:16.828 出现 1 次 `状态不一致 @动作 #4`（`本地 敌=1:20/62` vs `对方 敌=1:16/62`，连续 1/2 次），
+  未达阈值、无 `状态分叉`；B 无。这是 r28–r31 已知的 HP/校验时点残余，与只读诊断无关，仍需显式 EncounterId/Revision 或统一事务后根治。
+- **不宣布协议不变量定案**：r36 支持"Finish token 生命周期 + 身份关联 + 清队确认"作为诊断事实，并首次给出 HP 阶段与帧关闭后写入的证据；
+  但反例说明 Finish 终态不是 HP drain 屏障。下一步（r37，仍先诊断）应定义**外层操作作用域**（根出牌操作 + 所有 triggered relic/子解析直到作用域内
+  不再有活跃 producer lease），在作用域边界而不是 Finish 边界统计 `ActiveHpWriters` / `PendingHpEvents`；再补 Running-at-cleanup、反制、GameOver、嵌套、过期帧样本。
+  之后才考虑把这些事实写进协议不变量并开始 `ResolutionGroup` Shadow 收集器。

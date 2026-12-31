@@ -1,16 +1,24 @@
-﻿DiceomancerCoop 0.4.6.36 (source snapshot through round 32 + diagnostic ResolutionTrace; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 36 + diagnostic ResolutionTrace; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
-Built: 2026-12-31 Asia/Shanghai
+Built: 2027-01-01 Asia/Shanghai
 
-DiceomancerCoop.dll   60a3f534a8d321feaae473a7f59716a00408a5fb7a9fab867164ef02474a4d00
+DiceomancerCoop.dll   6954afc1119df12bd582b0924bb076552888d5555578b98e2c8e1cbf26f8de53
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 79/79 tests pass.
-- Round 35 diagnostic build (60A3F534, not packaged in the full zip): ResolutionTrace now tracks Finish lifecycle (CommandFinished completion, confirmed queue-drop cancellation) and Encounter labels (default OFF; enable with
-  DICE_COOP_RESOLUTION_TRACE=1). Trace only, no sync behavior change. See docs/RESOLUTION-TRACE-FINDINGS.md.
+- Round 36 diagnostic build (6954AFC1, 871,424 B, not packaged in the full zip): ResolutionTrace r36 fixes four r35 gaps —
+  object-identity Finish↔Frame binding (ctor postfix `__instance`), identity-based CommandFinished handling (completed command
+  captured at LogManager.AddLogByCommandEnd because `_executingCommand` is already null in CommandFinished), two-phase cleanup
+  confirmation (Prefix snapshots, Postfix re-checks queue + executing), and no 20 s frame deletion (stale_frame_warning only).
+  New HP writer leases + produced/sent/received/applied stages + hp_event_after_close. Dual-instance LAN run 2027-01-01
+  00:39–00:43: 57 frames all closed (23+34), 0 finishObj mismatches / 0 unmapped / 0 contradictions; 22+31 finish_complete,
+  1+3 cleanup-confirmed finish_cancelled, 5+5 wins; non-Casted Copy/Util observed; 18 post-Finish HP events on B occurred
+  after frame close and were followed by CommandTriggeredRelic (Finish terminal is NOT a HP-drain barrier).
+  Default OFF (DICE_COOP_RESOLUTION_TRACE=1); trace only, no sync behavior change. See docs/RESOLUTION-TRACE-FINDINGS.md.
+- Round 35 diagnostic build (60A3F534, superseded by r36): Finish lifecycle via CommandFinished, confirmed queue-drop cancellation, Encounter labels.
 - r21 (D983C566): dual-instance LAN run; shop purchases verified on both sides after removing the test-only 8-gold reserve.
 - r23 (A843F6F0): dual-instance LAN run; loot clicker passed 33 cumulative loot actions with 0 give-ups and 3 relic pickups
   (old lifetime counter abandoned every new panel after 30 total actions); pre-battle HP-set buffering/replay observed working.

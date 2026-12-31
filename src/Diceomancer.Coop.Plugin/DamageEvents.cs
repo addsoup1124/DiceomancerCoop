@@ -55,6 +55,8 @@ namespace Diceomancer.Coop.Plugin
             public int Id;
             public int[] Values;
             public string Cause;
+            /// <summary>r36 诊断：这次伤害窗口是否登记过 HP writer 租约（只有敌人且快照成功才登记）。</summary>
+            public bool TraceWriter;
         }
 
         /// <summary>prefix/postfix 成对出现，所以这里严格是栈结构（支持嵌套伤害）。</summary>
@@ -132,12 +134,15 @@ namespace Diceomancer.Coop.Plugin
                 var vals = EnemySync.SnapshotSections(__instance);
                 if (vals == null) { _stack.Add(null); return; }
 
+                // r36 诊断：伤害窗口 = 一个可能产生共享 HP 事件的生产者；只登记租约，不改窗口行为。
+                ResolutionTrace.NoteHpWriterOpen("damage");
                 _stack.Add(new Snap
                 {
                     Enemy = __instance,
                     Id = id,
                     Values = vals,
                     Cause = __originalMethod != null ? __originalMethod.Name : "?",
+                    TraceWriter = true,
                 });
             }
             catch
@@ -149,9 +154,9 @@ namespace Diceomancer.Coop.Plugin
         /// <summary>伤害入口之后：按段算差值（正数 = 掉血），每段发一条变化量。</summary>
         private static void Postfix(object __instance)
         {
+            Snap snap = null;
             try
             {
-                Snap snap = null;
                 if (_stack.Count > 0)
                 {
                     snap = _stack[_stack.Count - 1];
@@ -203,10 +208,11 @@ namespace Diceomancer.Coop.Plugin
                 }
                 if (dels.Count > 0)
                 {
-                    ResolutionTrace.NoteHpDeltaBatch(snap.Id, secs.ToArray(), dels.ToArray(), snap.Cause);
+                    // r36 诊断：生成事件（he 编号）→ 发送结果；仍走 Control 通道，未改行为。
+                    int hpEvent = ResolutionTrace.NoteHpDeltaBatch(snap.Id, secs.ToArray(), dels.ToArray(), snap.Cause);
                     // 仍走 Control 通道（第 30 轮回退有序 HP：见 EnemySync.EmitHpSet 注释）。
                     // 保留批动作本身：一次伤害的多段在同一消息里原子应用，不再逐段拆开。
-                    Sync.Send(new EnemyHpDeltaBatchAction
+                    bool hpSent = Sync.Send(new EnemyHpDeltaBatchAction
                     {
                         EnemyId = snap.Id,
                         Sections = secs.ToArray(),
@@ -216,6 +222,7 @@ namespace Diceomancer.Coop.Plugin
                         FromPeer = DiceCoopPlugin.LocalPeerIndex,
                         Cause = snap.Cause,
                     });
+                    ResolutionTrace.NoteHpSent(hpEvent, hpSent);
                     for (int k = 0; k < dels.Count; k++)
                     {
                         _sent++;
@@ -239,6 +246,8 @@ namespace Diceomancer.Coop.Plugin
             }
             finally
             {
+                // r36 诊断：关闭这次伤害窗口名下的 writer 租约（与是否发出事件无关，Prefix 登记过就必须关）。
+                if (snap != null && snap.TraceWriter) ResolutionTrace.NoteHpWriterClose("damage");
                 if (_depth > 0) _depth--;
             }
         }
