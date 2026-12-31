@@ -215,6 +215,9 @@ B 第三张 Strike（击杀最后敌人）：
    - 实测 4 次取消：A 1 次（`id=14 BentDriedFish enc=9000#4 source=Util`，t=155.060）；B 3 次（`id=2/4/9 Strike enc=5000#1、5004#2、1002#3`，Casted）。
      4 次都是 `cleanup_begin finishes=1 queuedUnstarted=1 running=0` → 游戏对队列 Finish 调 `finish_battleover_resolve` → `finish_cancelled confirmed=1`
      → `cleanup_confirmed observed=1 cancelled=1 stillQueued=0 queueLenAfter=0`。`finish_keep_running=0`、`cleanup_unconfirmed=0`、`cleanup_error=0`。
+   - Encounter 事实独立：两端各 5 次 `win_entered` 均 `openFrames=0 attributed=1`；随后下一场 `execute_start` 处的 `encounter_end_state`
+     均为 `ended=1 cleanupConfirmed=1`。r36 仍是清队确认先于 Win（例：B enc 5000#1 cleanup_confirmed t=23.790 → win_entered t=24.170，约 0.38s），
+     但两条件最终都成立；`EnsureEncounter` 只在下一个 `execute_start` 才换标签。
 
 ## r36 计数（两端）
 
