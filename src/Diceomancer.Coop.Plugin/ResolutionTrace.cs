@@ -33,6 +33,8 @@ namespace Diceomancer.Coop.Plugin
             public string CardName;
             public double Start;
             public int HpOps, ControlSends;
+            public bool FeedbackDone;
+            public bool FinishExecuteStarted;
         }
 
         internal static bool Enabled => _enabled;
@@ -82,6 +84,21 @@ namespace Diceomancer.Coop.Plugin
                         harmony.Patch(ctors[0], prefix: new HarmonyMethod(self.GetMethod(nameof(FinishCtorPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
                         patched++;
                     }
+                    var finishExec = finishT.GetMethod("Execute", Any, null, Type.EmptyTypes, null);
+                    if (finishExec != null)
+                    {
+                        harmony.Patch(finishExec, prefix: new HarmonyMethod(self.GetMethod(nameof(FinishExecutePrefix), BindingFlags.NonPublic | BindingFlags.Static)));
+                        patched++;
+                    }
+                }
+                // CardManager.CardUsed 对 Casted 牌的最后一步：TriggerManager.AddTrigger("CastCardFinished")
+                var triggerBaseT = asm.GetType("Trigger.TriggerBase", false);
+                var triggerMgrT = asm.GetType("Trigger.TriggerManager", false);
+                var addTrigger = triggerBaseT == null ? null : triggerMgrT?.GetMethod("AddTrigger", Any, null, new[] { triggerBaseT }, null);
+                if (addTrigger != null)
+                {
+                    harmony.Patch(addTrigger, prefix: new HarmonyMethod(self.GetMethod(nameof(TriggerAddPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
+                    patched++;
                 }
                 _enabled = patched > 0;
                 DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断）" : "未找到挂点，未启用"));
@@ -171,15 +188,62 @@ namespace Diceomancer.Coop.Plugin
             if (idx >= 0)
             {
                 var f = _stack[idx];
+                f.FeedbackDone = true;
                 Emit("feedback_complete", f.Id, f.Parent,
                     "card=" + f.CardName + " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
                     " hpOps=" + f.HpOps + " controlSends=" + f.ControlSends);
-                _stack.RemoveAt(idx);
             }
             else
             {
                 Emit("feedback_complete", CurrentId, CurrentParent, "card=" + NameOf(card) + " (无对应 execute_start)");
             }
+        }
+
+        private static void FinishExecutePrefix(object __instance)
+        {
+            if (!_enabled) return;
+            int idx = FindFeedbackFrame();
+            if (idx >= 0) _stack[idx].FinishExecuteStarted = true;
+            Emit("finish_execute_start", idx >= 0 ? _stack[idx].Id : CurrentId, idx >= 0 ? _stack[idx].Parent : CurrentParent,
+                "card=" + (idx >= 0 ? _stack[idx].CardName : "?"));
+        }
+
+        // CardManager.CardUsed 对 Casted 牌的最后一步（放牌堆/耗竭等 await 之后）→ 近似“卡牌私有收尾完成”
+        private static void TriggerAddPrefix(object[] __args)
+        {
+            if (!_enabled || __args == null || __args.Length == 0 || __args[0] == null) return;
+            try
+            {
+                var trig = __args[0];
+                // TriggerBase.TriggerName 是 public readonly 字段（不是属性）——r33 用 GetProperty 读成 null，
+                // 导致 card_used_complete 从不触发、帧永不弹出。两种都兼容。
+                var tt = trig.GetType();
+                var name = tt.GetField("TriggerName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(trig) as string
+                           ?? tt.GetProperty("TriggerName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(trig) as string;
+                if (!string.Equals(name, "CastCardFinished", StringComparison.Ordinal)) return;
+                int idx = FindFeedbackFrame();
+                if (idx >= 0)
+                {
+                    var f = _stack[idx];
+                    Emit("card_used_complete", f.Id, f.Parent,
+                        "card=" + f.CardName + " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
+                        " finishExecStarted=" + (f.FinishExecuteStarted ? "1" : "0") +
+                        " hpOps=" + f.HpOps + " controlSends=" + f.ControlSends);
+                    _stack.RemoveAt(idx);
+                }
+                else
+                {
+                    Emit("card_used_complete", CurrentId, CurrentParent, "(无 FeedbackDone 帧)");
+                }
+            }
+            catch { }
+        }
+
+        private static int FindFeedbackFrame()
+        {
+            for (int i = _stack.Count - 1; i >= 0; i--)
+                if (_stack[i].FeedbackDone) return i;
+            return -1;
         }
 
         private static int FindFrame(object card)

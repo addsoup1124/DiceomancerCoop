@@ -78,3 +78,58 @@
 2. ResolutionGroup 的收集器应同时抓 `EnemyHpSetSync` 与 `DamageEvents`，并排除 `EnemyScaleAckAction` 这类控制回执。
 3. `CommandCardFinish` 构造之后仍可能有共享写入，意味着“来源端在本地结算完毕再提交”必须等到这些写入完成之后；否则 Commit 会缺事件。
 4. Ticket 的申请入口至少包括：玩家主动出牌（含房主，改 `RequestCast.Defer` 的 host 直通）、主动遗物（`TryActivateRelic`）、骰子/数值界面进入前、敌方回合开始（EnemyPhaseTicket），以及任何会写共享世界的自动/触发效果。
+
+---
+
+# 第二次诊断（r33/r34，2026-01-01 00:16–00:20）：把完成标记挂到 Finish.Execute / CardUsed
+
+**构建**：插件 `17A282A48F018E68CCB894D9DBA40749DAC3F5EFCCBF9DB1C6366DEEF0234B5B`（854,016 B；6 个挂点，仍默认关闭，`DICE_COOP_RESOLUTION_TRACE=1`）。Core 未变 `FB98BE83…`。79 tests passed。
+**证据**：`build/incoming/fullauto-0.4.6.36-20260101-0016-r33-trace/`、`build/incoming/fullauto-0.4.6.36-20260101-0018-r34-trace2/`（r34 运行约 90 秒，内存见底前关闭）。
+
+## 挂点变化
+- 帧不再在 `CommandCardFinish` **构造**时弹出，而是在：
+  - `CommandCardFinish.Execute` 开始（`finish_execute_start`）
+  - `CardManager.CardUsed` 对 Casted 牌的最后一步 `TriggerManager.AddTrigger(new TriggerBase("CastCardFinished"))`（`card_used_complete`）时弹出。
+  - 注意 `Trigger.TriggerBase.TriggerName` 是 public readonly **字段**（r33 误用 GetProperty 导致帧永不弹出、后续 HP 事件被错归旧帧；r34 已修正）。
+
+## r34 正常路径：HP 事件发生在 Finish.Execute 完成之前
+
+| 例子（r34） | execute_start | feedback_complete（ctor） | HP 事件（发送） | finish_execute_start | card_used_complete |
+|---|---|---|---|---|---|
+| A StoneAxe #1 | 39.428 | 39.504 | **39.528** hp_delta id=1 (0:4) | 39.593 | 39.595 |
+| A StoneAxe #2 | 69.293 | 69.360 | **69.377** hp_delta id=2 (0:4) | 69.443 | 69.443 |
+| A Dice #3 | 70.462 | 70.528 | **70.806** hp_set id=3 (sec2=4) | 71.233 | 71.269 |
+| B Strike #1 | 22.498 | 22.593 | **22.617** hp_delta id=1 (0:2;1:2) | 22.682 | 22.684 |
+
+（同一进程 CoopClock 秒；事件顺序：feedback_complete → HP 事件 → finish_execute_start ≈ card_used_complete。HP 事件此时都在帧内，id 正确。）
+
+**回答 GPT 的关键问题**：对正常结算的牌，**最后一条 HP 事件发生在 `CommandCardFinish.Execute` 完成之前**（样本里甚至在它开始之前）；等待 `CommandCardFinish.Execute` 完成（或等价的 CardUsed 完成）能够覆盖 r32 看到的 17–253ms 延迟 HP 批次。r32 的 id=-1 是因为当时以 CommandCardFinish **构造**为关闭点。
+
+## 但击杀/战斗结束路径：CommandCardFinish.Execute 可能根本不发生
+
+B 第三张 Strike（击杀最后敌人）：
+```
+[00:19:25.463] ev=execute_start id=3 ... card=Strike
+[00:19:25.530] ev=feedback_complete id=3 ...
+[00:19:25.557] ev=hp_delta_batch_sent id=3 ... enemy=1 deltas=1:3   ← 事件仍在帧内
+[00:19:25.986] ... 战斗胜利判定的入口 Win()
+[00:19:26.425] ... 阶段=领奖
+（没有 finish_execute_start，也没有 card_used_complete）
+```
+- r34 计数：A `execute_start=4 / feedback_complete=4 / finish_execute_start=4 / card_used_complete=4`；B `10 / 10 / 8 / 8` —— **有 2 个 resolve 在 feedback 之后没有 Finish.Execute/CardUsed**（均为击杀最后敌人/战斗结束附近）。
+- 未弹出的帧会残留并错误归属后续 HP 事件（r34 中 B 第 3 帧在 26 秒后把新战斗的 hp_set 认到了 id=3 上——这是诊断器的局限，不是游戏行为）。
+
+## 对关闭条件的修正建议（待确认）
+`CloseReady` 除 `OuterOperationCompleted && PendingResolvers==0 && PendingCardFinishes==0 && ActiveHpWriters==0 && PendingHpEvents==0` 外，必须增加 **EncounterEnded/Cancelled 终止路径**：
+- 击杀最后敌人/战斗结束时，`CommandCardFinish.Execute` 可以永远不来；所有等待中的 `PendingCardFinishes` 必须在 `Win()`/战斗收尾/命令丢弃时被取消并递减。
+- 同样要取消/关闭被反制、被吞掉、卡牌对象销毁导致中断的 Frame；关闭时必须有“所有 HP 生产者结束 + 事件 drain 完成”的确认。
+- 非 Casted 来源（Spawn/Copy/Util）的牌 `CardUsed` 不会发 `CastCardFinished` trigger，也需要各自的完成标记（或统一以 CommandCardFinish.Execute 的 state machine 最终完成为准）。
+
+## 其它
+- r34 运行约 90 秒内无 `状态不一致` / `状态分叉` 日志（样本小）。
+- 运行期间空闲内存一度跌到 ~1.6GB，随后关闭；r34 归档后无残留进程，A 配置已还原。
+
+## 下一步（仍不改同步行为）
+1. 给 `ResolutionTrace` 加：战斗结束/Win 时取消所有挂起帧（日志 `encounter_end_cancel`）；CommandCardFinish.Execute 的 **async 最终完成**（若可从 state machine 完成判定）或继续以 CardUsed AddTrigger 作为完成标记并说明非 Casted 情况。
+2. 再做一轮 r35 验证：击杀牌在 Win 时能正确关闭，HP 事件不跨战斗误归属；同时确认非 Casted 牌/嵌套生成牌的完成标记。
+3. 把这些事实写进协议不变量后再开始 `ResolutionGroup` Shadow 收集器（不改发送/同步）。
