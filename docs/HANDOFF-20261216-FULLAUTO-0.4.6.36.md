@@ -6,10 +6,11 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **871,424 B / SHA256 `6954AFC1119DF12BD582B0924BB076552888D5555578B98E2C8E1CBF26F8DE53`**（第 36 轮**诊断构建**，2027-01-01 00:39–00:43 双开跑过、已关闭归档；见 §25；含默认关闭的 `ResolutionTrace` 只读诊断 r36，**同步行为未改**；79 tests passed）
-  - r36 诊断器按 GPT 复审修正：去掉 20 秒硬删帧、Finish/Resolve 对象身份关联、`CommandFinished` 按具体命令身份处理、清队 Prefix/Postfix 两阶段确认，并新增 HP 事件四阶段/writer 租约记录。实测 57 帧全部闭合、0 误配；首次抓到"Finish 完成后 `CommandTriggeredRelic` 仍在帧外写共享 HP"的反例（见 §25 与 `docs/RESOLUTION-TRACE-FINDINGS.md` 第四次诊断）。
-  - r36 未覆盖（仍需专门样本）：Running-at-cleanup、反制、`CheckIsValid=false`、GameOver 清队、嵌套帧（`parent>=0`）、20 秒过期帧；本轮非 Casted 覆盖到 Copy/Util（非 Spawn/AutoPlay）。
-  - 上一个非诊断完整包构建：`ED63BE93…`（第 31 轮，857…→847,360 B；含 HP 有序回退 Control、原子批动作 + 采样前 flush；已打进完整包）。诊断构建 `1C7B439D` / `1DFAAB04` / `17A282A4` / `60A3F534` 都**没有进完整包**。
+- 当前最新源码构建：`DiceomancerCoop.dll` **886,272 B / SHA256 `6B8EE68BBF85DA873990BF550C208DB8A2A7CDCA9E84528670F9A22D67F20E70`**（第 37 轮**诊断构建**，2027-01-01 00:58–01:02 双开跑过、已关闭归档；见 §26；含默认关闭的 `ResolutionTrace` 只读诊断 r37（OperationScope 影子追踪），**同步行为未改**；79 tests passed）
+  - r37 新增 `ResolutionTrace.Scope.cs`：OperationScope 影子追踪（根操作→后代命令→Trigger→HP writer 的因果归属）；`AddCommand`/`InsertCommand` Postfix 记录入队身份，`TriggerManager.AddTrigger` Prefix/Postfix 记录同步派发，HP writer 租约改为唯一 ID；`unscoped_shared_write` 不按时间归属。实测两轮共 550 个 Scope 开始、548 个闭合（r37a 结束时两端各剩 1 个章节过渡中的 Scope，r37b 全部闭合）；B 端 14 个出牌 Scope 重现"Finish 后遗物 HP 事件归回原 Scope"；B 端 4 条新战斗初始化 HP 写入被正确标为 unscoped（见 §26 与 findings 第五次诊断）。
+  - r37 仍未覆盖：Running-at-cleanup、反制、GameOver 清队、真正嵌套帧、Spawn/AutoPlay、遗物孙命令链路、>20s 未关帧；unscoped 写入的生产者调用栈未定位（r37b 新增 `stack=` 但未命中）。
+  - 上一个诊断构建（r36）：`6954AFC1…`，871,424 B，2027-01-01 00:39–00:43 双开；去掉 20 秒硬删帧、Finish/Resolve 对象身份关联、`CommandFinished` 按命令身份处理、清队两阶段确认、HP 四阶段/writer 租约；57 帧 0 误配，抓到 Finish 后 `CommandTriggeredRelic` 写 HP 反例（见 §25 与 findings 第四次诊断）。
+  - 上一个非诊断完整包构建：`ED63BE93…`（第 31 轮，857…→847,360 B；含 HP 有序回退 Control、原子批动作 + 采样前 flush；已打进完整包）。诊断构建 `1C7B439D` / `1DFAAB04` / `17A282A4` / `60A3F534` / `6954AFC1` / `6B8EE68B` 都**没有进完整包**。
   - 第 28 轮 `2BC37EA7…`：HP 设值/单段变化量改走有序动作（验证发现单段有序仍会在多段伤害时错位，见 §22.3）
   - 第 26 轮 `6AE0A76D…`：倒下观战看牌库/图鉴的 UI 排队补丁（r26/r27 已跑，钩子安装成功但缺手动点击样本）
   - 第 24 轮 `7E07DD94…`：进战前 HP 设值+伤害变化量暂存回放（设值路径已在 r23/r26 实测，变化量路径尚未实测命中）、商店去保留金、LootClicker 每界面重置+15s 重试；见 §20
@@ -36,7 +37,7 @@
   `485B…` 在 00:49–00:51 验证过快照门；
   79 tests passed。A/B 实例已正常关闭，A 配置已恢复。
 - 当前完整包 `build\dist\DiceomancerCoop-0.4.6.36-full.zip` **已于第 31 轮重打**：1,184,455 B / zip SHA256 `240AA5F81A303E9CC3E4715DBC8F6E6819A7DDFEE433581CB20988C0689813FF`，内含插件 `ED63BE93…` + Core `FB98BE83…`；备份：`build/backups/DiceomancerCoop-0.4.6.36-full.pre-r31-20261231.zip`（第 29 轮包），更早见 §22.7 / §20.7。
-  - **r32–r36 只加诊断（ResolutionTrace，默认关闭），未改同步/未重打 zip**；要出包需等架构改动落地并验证后再打（或单独把诊断开关一起打进包）。
+  - **r32–r37 只加诊断（ResolutionTrace，默认关闭），未改同步/未重打 zip**；要出包需等架构改动落地并验证后再打（或单独把诊断开关一起打进包）。
 - A 配置已恢复正常（`UseSteam=true / SteamMode=GameAppId`）；B 保持 LAN。
   下次测试若临时改 A，测试后仍要恢复 `build\tmp\dualtest-stage1-20261215\diceomancer.coop.cfg.A.before`。
 - 长跑的两个 Diceomancer 进程已正常关闭；下次部署前仍应检查。
@@ -1213,3 +1214,45 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 2. 专门样本补齐：Running-at-cleanup（清队时 Finish 正在执行）、反制（无 Finish 的 Resolver）、`CheckIsValid=false`（`resolver_skipped`）、GameOver 清队路径、真正嵌套（`parent>=0`）、>20s 未关帧（验证只提醒不改状态）。
 3. 以上通过后才把事实写进协议不变量文档，再开始 `ResolutionGroup` Shadow 收集器（只收集、不改发送）。
 4. 旧账不变：完整包重打、3/4 人/Steam 跨机、显式 EncounterId/Revision 根治状态不一致、地图/奖励/商店决策等。
+
+## 26. 第 37 轮（2027-01-01 00:54–01:02）：OperationScope 影子追踪（r37，只诊断）
+
+> 只加诊断，不改同步、不申请 Ticket、不做正式 ResolutionGroup；`DICE_COOP_RESOLUTION_TRACE=1` 才启用。详细事件、计数、日志摘录见 `docs/RESOLUTION-TRACE-FINDINGS.md` 的"第五次诊断（r37…）"。
+
+### 26.1 构建 / 部署 / 现场
+- 最终插件 `DiceomancerCoop.dll` **886,272 B / `6B8EE68BBF85DA873990BF550C208DB8A2A7CDCA9E84528670F9A22D67F20E70`**（17 个挂点）；Core `FB98BE83…` 未变；79 tests passed。
+- **r37a**：`B6054A6FCCD910BB93BC7B77DE3A62411EBCF1DEE7F71942C6ED4DA765736992`（885,760 B），00:54:06–00:58:10，A/B 各 5 场胜利；归档 `build/incoming/fullauto-0.4.6.36-20270101-0054-r37-first/`（`A-host.log` 1,360,584 B SHA `496EA122…`；`B-client.log` 1,635,714 B SHA `6C74C1FA…`）。
+- **r37b**：最终构建 `6B8EE68B…`，00:58:38–01:02:06，A/B 各 4 场胜利；归档 `build/incoming/fullauto-0.4.6.36-20270101-0058-r37-final/`（`A-host.log` 1,199,661 B SHA `06DBB2CF…`；`B-client.log` 1,450,077 B SHA `8DDAF03A…`）。
+  - r37a→最终构建只差：`hp_event_sent` 的 scope 计数字段改为递减后取值；`unscoped_shared_write` 附加 `stack=` 调用栈提示。Scope 评估逻辑不变。
+- 环境：同 r36（`DICE_COOP_AUTO=force`、`DICE_COOP_AUTOSTART=1`、`DICE_COOP_AUTOLINK=1`、`DICE_COOP_AUTO_TRAVEL_CLIENT=1`、`DICE_COOP_PLAY=2`、`DICE_COOP_ALLOW_DIRECT=1`、`DICE_COOP_RESOLUTION_TRACE=1`）；r37a 用 SAVE_TAG R37A/R37B，r37b 用 R37C/R37D。A 跑前临时 LAN、跑完已还原 Steam/GameAppId；两端均已正常关闭，无残留进程。
+- 完整包/zip 仍为 r31（插件 `ED63BE93…` + zip `240AA5F8…`）；r32–r37 诊断构建**未打 zip**。
+
+### 26.2 改了什么（只诊断）
+- 新增 `ResolutionTrace.Scope.cs`（`ResolutionTrace` 改为 partial）：`OpScope / CmdReg / TrigRec`；`scope_begin / scope_close_ready / scope_close_blocked / scope_activity_after_close`；`cmd_enqueue / cmd_terminal / cmd_terminal_inferred / cmd_terminal_cleanup`；`trigger_begin / trigger_end`；`unscoped_shared_write`（含 `StackHint()`）。
+- 归属规则（对象身份 + 创建时上下文，**不按时间/最新帧**）：
+  - 命令入队 Postfix（确认命令真的进入 `CommandQueue` 才登记）：`CommandCastCard`（唯一创建点 `CardManager.TryToUseCard`，玩家输入且要求 `!GetIsCommandBusy()`）→ 新 Scope；否则有 Trigger 派发 → 继承该 Trigger 的 Scope（`parent=trigger#T…`）；否则 `_executingCommand` 已登记 → 继承其 Scope（`parent=command(type)`）；否则 → 新 Scope（root=该命令）。
+  - Trigger 派发（`AddTrigger` Prefix+Postfix）：栈顶 Trigger 的 Scope → 否则执行中命令的 Scope → 否则新 Scope（root=Trigger）。
+  - 命令终态：`CommandFinished` 按 r36 的完成身份标 completed；没有 Log 身份（CheckIsValid=false 等）时用"已不在 CommandQueue 且不是 `_executingCommand`"反推（`cmd_terminal_inferred`）；清队 → `cleanup_dropped`。
+  - HP：`CurrentScopeForHp()` = 当前 Trigger 栈顶或当前执行命令登记的 Scope；找不到 → `unscoped_shared_write`（`lastClosedFrame` 仅参考）。writer 租约改为唯一 lease ID（`NoteHpWriterOpen` 返回 ID、`NoteHpWriterClose(int)` 按 ID 关闭；`Snap.TraceLease`）。
+  - 影子关闭：`RootCompleted && PendingCommands==0 && PendingTriggers==0 && ActiveWriters==0 && PendingHpSend==0` → `scope_close_ready` 并冻结；`PendingHpSend>0` 记 `scope_close_blocked`（不按时间放行）；冻结后同 Scope 再有活动 → `scope_activity_after_close`。
+- 挂点（r36 的 14 → **17**）：新增 `AddCommand` Postfix、`InsertCommand` Postfix；`AddTrigger` 由 Prefix 改为 Prefix+Postfix；`CommandFinished` Postfix 增加 `__instance` 参数并在无 Log 身份时调用 `InferRemovedCommands`；`CleanupPostfix` 追加 `OnCleanupScopes`；`TriggerAddPrefix` 改名 `TriggerPrefix`（保留 r34 的 `CastCardFinished` 里程碑）。
+- `ResolutionTrace.cs`：Frame 增 `ScopeId`；execute_start/finish_complete/frame_closed 带 scope 信息；`NoteHpProduced`/`NoteHpSent`/`NoteHpWriterOpen/Close` 接 Scope；`command_finished_no_identity` 分支调用推断；`command_finished_other` 等所有完成路径调用 `OnCommandTerminal`。
+- `DamageEvents.cs`：`Snap.TraceWriter` → `TraceLease`（Prefix 取 lease ID，Postfix finally 按 ID 关闭）。
+- `EnemySync.cs`：`EmitHpSet` 的 set writer 用 `hpLease` 局部变量按 ID 关闭。
+- **引擎事实（核对反编译）**：`TriggerManager.AddTrigger` 同步派发（`CallTriggerEvent` 立即调用注册回调），没有触发队列；`TriggerManagerAgent` 只有 `List<TriggerTargetPack>` 注册表。`RelicEffect.TriggerThisRelicEffect` 在回调里直接 `new CommandTriggeredRelic(...)` → `InsertCommand`。因此本引擎 PendingTriggerWork 只有派发中的回调。
+- 只读诊断，未改同步/发送/时序；`GameAdapterBridge.cs`/`DiceCoopPlugin.cs` 本轮无改动。
+
+### 26.3 实测结果
+- 计数表见 findings 第五节。要点：两轮共 **550 个 Scope 开始、548 个闭合**（r37a A 140/139、B 163/162；r37b A 107/107、B 140/140）；r37a 结束时两端各剩 1 个 `CommandWorldPhase` Scope（A `#S140` / B `#S163`，`enc=2001#5`，各 2 条 WorldPhase 后代 pending）——是关闭游戏时章节过渡仍在进行，不是追踪异常。
+- 出牌/Finish：r37a A/B `execute_start=17/29`、`finish_complete=15/24`、`finish_cancelled=2/5`、`win=5/5`；r37b `20/34`、`17/33`、`3/1`、`4/4`。`finish_keep_running=0`（未覆盖）。
+- 因果链实证（r37a B `#S44`）：`CommandCastCard(Strike)` 根 → `CastCardFinished` 的 `CommandTriggeredRelic`（`parent=trigger#T97`，派发时执行命令 `CommandCardFinish(Strike)`）→ Frame 4 在 t=52.661 关闭（`scopeClosed=0 scopePendingCmds=1`）→ t=52.730 HP 事件 `scope=#S44 afterFrameClose=1 frameCloseAge=0.069` → t=53.044 遗物命令 completed → t=53.045 `scope_close_ready #S44 cmds=6/6 triggers=9 hpProduced=2 hpAfterFrameClose=1`。归属来自入队/派发身份，不按时间。
+- 规模：r37a B 有 29 个 `root=CommandCastCard` 且含 trigger-parented `CommandTriggeredRelic` 的 Scope，其中 **14 个** `hpAfterFrameClose>0`；A 3 个（`hpAfterFrameClose=0`）。r37b 的 34 个同类 Scope 没有 `hpAfterFrameClose`（种子不同、未重现该反例）。
+- `unscoped_shared_write`：r37a B 4 条（t=84.295–84.296，he=12..15，`kind=set`，enemy=1 段 0..3 = 24/30/36/40），发生在 `CommandStartBattlePhase` 的 Scope `#S62` 于 t=84.178 关闭后 117ms，当时 `exec=-`、`trigDepth=0`；紧邻日志为 `[敌人] 本机把怪 1 第 1 段血设成 24/24…` → 新战斗敌人初始 HP 写入，未按时间归到上一张牌/Scope。r37b 未出现（0）。
+- 异常全 0：`scope_trace_error`、`trigger_end_unmatched`、`cmd_terminal_unregistered`、`cmd_enqueue_duplicate`、`hp_writer_close_unmatched`、`finish_complete_contradiction`、`cleanup_error`、`hp_send_failed`、`scope_activity_after_close`、`scope_close_blocked`。`cmd_terminal_inferred=1`（r37a A，`CommandIntentionTriggered scope=#S110`）。`cmd_enqueue_rejected`：r37a B 29、r37b B 34（AddCommand 因 `isStopReceiveNewCommand` 拒绝，未登记）。
+- 残留联机：r37a A 在 00:57:40/43 连续两次 `状态不一致 @#38/#39`（本地 `敌=1:27/132` vs 对方 `30/132`）并触发 1 次 `状态分叉`；r37b 两端 0。仍是 r28–r31 的 HP/校验时点残余，与本轮只读诊断无关。
+
+### 26.4 下一步（r38，仍先诊断）
+1. 用 `unscoped_shared_write` 的 `stack=`（r37b 已加但未命中）定位命令/Trigger 之外的共享写者（r37a 的新战斗初始化 4 条），决定它归入 Encounter 初始化/基线还是一个新的操作 Scope；在此之前不冻结任何 CloseReady。
+2. 补样本：Running-at-cleanup、反制（无 Finish 的 Resolver）、GameOver 清队、真正嵌套帧、**遗物→Trigger→孙命令**（两轮 `exec=CommandTriggeredRelic` 的 trigger-parented 入队为 0）、Spawn/AutoPlay、>20s 未关帧。
+3. 明确 PendingTriggerWork 的协议定义（本引擎 `AddTrigger` 同步派发、无触发队列）；远端 ACK 仍属之后 Commit ACK 屏障。
+4. 通过后才讨论把 OperationScope 关闭条件写进协议不变量，再开始 `ResolutionGroup` Shadow 收集器（只收集、不改发送）。旧账（完整包重打、3/4 人/Steam 跨机、EncounterId/Revision、决策层等）不变。

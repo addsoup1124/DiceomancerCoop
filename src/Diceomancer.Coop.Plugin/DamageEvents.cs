@@ -55,8 +55,8 @@ namespace Diceomancer.Coop.Plugin
             public int Id;
             public int[] Values;
             public string Cause;
-            /// <summary>r36 诊断：这次伤害窗口是否登记过 HP writer 租约（只有敌人且快照成功才登记）。</summary>
-            public bool TraceWriter;
+            /// <summary>r37 诊断：这次伤害窗口的 writer 租约 ID（Prefix 返回、Postfix 按 ID 关闭；0=未登记）。</summary>
+            public int TraceLease;
         }
 
         /// <summary>prefix/postfix 成对出现，所以这里严格是栈结构（支持嵌套伤害）。</summary>
@@ -134,15 +134,15 @@ namespace Diceomancer.Coop.Plugin
                 var vals = EnemySync.SnapshotSections(__instance);
                 if (vals == null) { _stack.Add(null); return; }
 
-                // r36 诊断：伤害窗口 = 一个可能产生共享 HP 事件的生产者；只登记租约，不改窗口行为。
-                ResolutionTrace.NoteHpWriterOpen("damage");
+                // r37 诊断：伤害窗口 = 一个可能产生共享 HP 事件的生产者；Prefix 取得唯一 lease ID，Postfix 按 ID 关闭。
+                int traceLease = ResolutionTrace.NoteHpWriterOpen("damage");
                 _stack.Add(new Snap
                 {
                     Enemy = __instance,
                     Id = id,
                     Values = vals,
                     Cause = __originalMethod != null ? __originalMethod.Name : "?",
-                    TraceWriter = true,
+                    TraceLease = traceLease,
                 });
             }
             catch
@@ -246,8 +246,8 @@ namespace Diceomancer.Coop.Plugin
             }
             finally
             {
-                // r36 诊断：关闭这次伤害窗口名下的 writer 租约（与是否发出事件无关，Prefix 登记过就必须关）。
-                if (snap != null && snap.TraceWriter) ResolutionTrace.NoteHpWriterClose("damage");
+                // r37 诊断：按 Prefix 取得的 lease ID 关闭这次伤害窗口名下的 writer 租约（与是否发出事件无关）。
+                if (snap != null && snap.TraceLease > 0) ResolutionTrace.NoteHpWriterClose(snap.TraceLease);
                 if (_depth > 0) _depth--;
             }
         }

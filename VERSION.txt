@@ -1,15 +1,29 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 36 + diagnostic ResolutionTrace; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 37 + diagnostic ResolutionTrace; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-01 Asia/Shanghai
 
-DiceomancerCoop.dll   6954afc1119df12bd582b0924bb076552888d5555578b98e2c8e1cbf26f8de53
+DiceomancerCoop.dll   6b8ee68bbf85da873990bf550c208db8a2a7cdca9e84528670f9a22d67f20e70
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 79/79 tests pass.
-- Round 36 diagnostic build (6954AFC1, 871,424 B, not packaged in the full zip): ResolutionTrace r36 fixes four r35 gaps —
+- Round 37 diagnostic build (6B8EE68B, 886,272 B, not packaged in the full zip): ResolutionTrace r37 adds OperationScope shadow
+  tracking (`ResolutionTrace.Scope.cs`): command enqueue identity (AddCommand/InsertCommand postfix), synchronous TriggerManager
+  dispatch identity (AddTrigger prefix+postfix; the engine has no trigger queue), command terminal marking (including inferred
+  skip and cleanup drops), unique HP writer lease IDs, and HP event attribution to the current command/trigger scope.
+  Scope CloseReady (diagnostic only): RootCompleted && PendingCommands==0 && PendingTriggers==0 && ActiveWriters==0 &&
+  PendingHpSend==0. No time-based attribution: HP writes with no causal context are `unscoped_shared_write`.
+  Two dual-instance LAN runs 2027-01-01 00:54–01:02: 550 scopes started / 548 closed (the 2 open at the first run's end were
+  WorldPhase chapter transitions still executing when the game was closed); anomalies 0; B had 14 CommandCastCard-rooted
+  scopes with post-Finish relic HP events still attributed to the original scope (e.g. #S44: CastCardFinished trigger #T97 →
+  CommandTriggeredRelic → HP event after frame close with scope=#S44); B had 4 `unscoped_shared_write` events (new-battle
+  enemy initial HP 117 ms after the CommandStartBattlePhase scope closed), correctly not attributed by time.
+  Not covered: relic→trigger→grandchild command, Running-at-cleanup, counterspell, GameOver cleanup, true nested frames,
+  Spawn/AutoPlay, >20 s stale frames. Default OFF (DICE_COOP_RESOLUTION_TRACE=1); trace only, no sync behavior change.
+  See docs/RESOLUTION-TRACE-FINDINGS.md (fifth diagnosis).
+- Round 36 diagnostic build (6954AFC1, 871,424 B, superseded by r37): ResolutionTrace r36 fixes four r35 gaps —
   object-identity Finish↔Frame binding (ctor postfix `__instance`), identity-based CommandFinished handling (completed command
   captured at LogManager.AddLogByCommandEnd because `_executingCommand` is already null in CommandFinished), two-phase cleanup
   confirmation (Prefix snapshots, Postfix re-checks queue + executing), and no 20 s frame deletion (stale_frame_warning only).

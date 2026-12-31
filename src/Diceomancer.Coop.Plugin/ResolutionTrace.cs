@@ -45,7 +45,7 @@ namespace Diceomancer.Coop.Plugin
     /// 事件前缀 `[Coop][追踪] ev=… id=… parent=… peer=… t=…`；`enc=node#gen` 只是**本地诊断标签**
     /// （`EnsureEncounter` 按节点/上一场终止递增），不是最终网络协议的权威 EncounterId。
     /// </summary>
-    internal static class ResolutionTrace
+    internal static partial class ResolutionTrace
     {
         private static bool _enabled;
         private static FieldInfo _cardField;
@@ -94,6 +94,8 @@ namespace Diceomancer.Coop.Plugin
             public string Encounter = "?";
             public string Terminal = "";
             public double ClosedAt;
+            /// <summary>r37：Frame 只是事务追踪的子结构，不承担事务边界；这是它所属的 OperationScope（-1=未登记）。</summary>
+            public int ScopeId = -1;
             public int HpEvents { get { return HpSet + HpDelta; } }
         }
 
@@ -109,6 +111,8 @@ namespace Diceomancer.Coop.Plugin
             public int Id, FrameId, Parent;
             public string Source = "?";
             public double OpenedAt;
+            /// <summary>r37：writer 租约按唯一 ID 配对（不再按 source 反查），并记录开租约时的 OperationScope。</summary>
+            public OpScope Scope;
         }
 
         private static readonly List<CleanupAttempt> _cleanupStack = new List<CleanupAttempt>();
@@ -182,13 +186,33 @@ namespace Diceomancer.Coop.Plugin
                 }
 
                 // CardManager.CardUsed 对 Casted 牌的最后一步 AddTrigger("CastCardFinished") —— 仅是内部里程碑。
+                // r37：TriggerManager.AddTrigger 是**同步派发**（CallTriggerEvent 立刻调用注册回调），没有触发队列。
+                // Prefix/Postfix 夹住这次派发的整个调用栈，回调里构造的命令/打开的 writer 继承该 Trigger 的 Scope。
                 var triggerBaseT = asm.GetType("Trigger.TriggerBase", false);
                 var triggerMgrT = asm.GetType("Trigger.TriggerManager", false);
                 var addTrigger = triggerBaseT == null ? null : triggerMgrT?.GetMethod("AddTrigger", Any, null, new[] { triggerBaseT }, null);
-                if (addTrigger != null) { harmony.Patch(addTrigger, prefix: new HarmonyMethod(hook(nameof(TriggerAddPrefix)))); patched++; }
+                if (addTrigger != null)
+                {
+                    harmony.Patch(addTrigger, prefix: new HarmonyMethod(hook(nameof(TriggerPrefix))), postfix: new HarmonyMethod(hook(nameof(TriggerPostfix))));
+                    patched += 2;
+                }
 
                 if (pchT != null)
                 {
+                    // r37：命令入队后置。AddCommand/InsertCommand 可能因 isStopReceiveNewCommand 拒绝入队，所以 Postfix 里
+                    // 确认命令真的在 CommandQueue 里才登记；登记时记录：命令对象、当前执行命令、当前 Trigger 派发、继承的 ScopeId。
+                    MethodInfo addCmd = StaticReferences.AddCommand;
+                    if (addCmd == null)
+                    {
+                        var pchMethods = pchT.GetMethods(Any);
+                        for (int i = 0; i < pchMethods.Length; i++)
+                            if (pchMethods[i].Name == "AddCommand" && pchMethods[i].GetParameters().Length == 2) { addCmd = pchMethods[i]; break; }
+                    }
+                    if (addCmd != null) { harmony.Patch(addCmd, postfix: new HarmonyMethod(hook(nameof(EnqueuePostfix)))); patched++; }
+                    var iCmdT = asm.GetType("Command.ICommand", false);
+                    var insertCmd = iCmdT == null ? null : pchT.GetMethod("InsertCommand", Any, null, new[] { iCmdT, typeof(bool) }, null);
+                    if (insertCmd != null) { harmony.Patch(insertCmd, postfix: new HarmonyMethod(hook(nameof(EnqueuePostfix)))); patched++; }
+
                     // CommandFinished：出队后的收口回调。本身不带命令参数，且此时 _executingCommand 已被置空，
                     // 因此用 _pendingExecuted（Log 前缀捕获）来知道"刚完成的是哪条命令"。
                     var finishedM = pchT.GetMethod("CommandFinished", Any, null, Type.EmptyTypes, null);
@@ -224,7 +248,7 @@ namespace Diceomancer.Coop.Plugin
                 if (winM != null) { harmony.Patch(winM, prefix: new HarmonyMethod(hook(nameof(WinPrefix)))); patched++; }
 
                 _enabled = patched > 0;
-                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r36 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断）" : "未找到挂点，未启用"));
+                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r37 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断）" : "未找到挂点，未启用"));
             }
             catch (Exception ex)
             {
@@ -375,11 +399,12 @@ namespace Diceomancer.Coop.Plugin
                 CardName = NameOf(card),
                 Source = SourceOf(card),
                 Start = now,
-                Encounter = _encounterLabel
+                Encounter = _encounterLabel,
+                ScopeId = ScopeIdOfCommand(__instance)
             };
             _open.Add(f);
             if (__instance != null) _resolveToFrame[__instance] = f;
-            Emit("execute_start", f.Id, f.Parent, "card=" + f.CardName + " enc=" + f.Encounter + " source=" + f.Source + " open=" + _open.Count);
+            Emit("execute_start", f.Id, f.Parent, "card=" + f.CardName + " enc=" + f.Encounter + " source=" + f.Source + " open=" + _open.Count + " scope=" + ScopeTag(f.ScopeId));
         }
 
         private static void CounteredPrefix(object __instance)
@@ -452,7 +477,7 @@ namespace Diceomancer.Coop.Plugin
                 f.FinishRunning = true;
                 Emit("finish_execute_start", f.Id, f.Parent,
                     "card=" + f.CardName + " enc=" + f.Encounter + " finishObj=" + ObjId(__instance) +
-                    (f.Closed ? " frameClosed=1" : "") + " state=" + FinishStateOf(f));
+                    (f.Closed ? " frameClosed=1" : "") + " state=" + FinishStateOf(f) + " scope=" + ScopeTag(ScopeIdOfCommand(__instance)));
             }
             else
             {
@@ -470,29 +495,49 @@ namespace Diceomancer.Coop.Plugin
                 (f != null ? " enc=" + f.Encounter : "") + " (战斗结束立即结算的替代路径)");
         }
 
-        // CardManager.CardUsed 对 Casted 牌的最后一步 —— 只是内部里程碑，不是统一完成标记。
-        private static void TriggerAddPrefix(object[] __args)
+        // TriggerManager.AddTrigger(trigger) 的 Prefix：同步派发的开始。
+        // 1) 保留 r34/r36 的 CastCardFinished 里程碑（card_used_trigger，不用于关闭）；
+        // 2) r37：为这次派发建 Trigger 记录（对象身份、父 Trigger/当前执行命令、继承的 ScopeId），并压栈。
+        private static void TriggerPrefix(object[] __args)
         {
             if (!_enabled || __args == null || __args.Length == 0 || __args[0] == null) return;
             try
             {
                 var trig = __args[0];
-                var tt = trig.GetType();
-                string name = null;
-                try { name = tt.GetField("TriggerName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(trig) as string; } catch { }
-                if (name == null)
+                string name = TriggerNameOf(trig);
+                if (string.Equals(name, "CastCardFinished", StringComparison.Ordinal))
                 {
-                    try { name = tt.GetProperty("TriggerName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(trig, null) as string; } catch { }
+                    Frame f = null;
+                    for (int i = _open.Count - 1; i >= 0; i--)
+                        if (_open[i].FinishRunning && !_open[i].FinishCompleted) { f = _open[i]; break; }
+                    Emit("card_used_trigger", f != null ? f.Id : CurrentId, f != null ? f.Parent : CurrentParent,
+                        "card=" + (f != null ? f.CardName : "?") + " enc=" + (f != null ? f.Encounter : _encounterLabel) +
+                        (f != null ? " finishObj=" + ObjId(f.Finish) : ""));
                 }
-                if (!string.Equals(name, "CastCardFinished", StringComparison.Ordinal)) return;
-                Frame f = null;
-                for (int i = _open.Count - 1; i >= 0; i--)
-                    if (_open[i].FinishRunning && !_open[i].FinishCompleted) { f = _open[i]; break; }
-                Emit("card_used_trigger", f != null ? f.Id : CurrentId, f != null ? f.Parent : CurrentParent,
-                    "card=" + (f != null ? f.CardName : "?") + " enc=" + (f != null ? f.Encounter : _encounterLabel) +
-                    (f != null ? " finishObj=" + ObjId(f.Finish) : ""));
+                OnTriggerBegin(trig, name);
             }
-            catch { }
+            catch (Exception ex) { Emit("scope_trace_error", -1, -1, "phase=trigger_prefix " + ex.Message); }
+        }
+
+        // AddTrigger 的 Postfix：同步派发结束（TriggerManager 没有触发队列，回调返回即派发完成）。
+        private static void TriggerPostfix(object[] __args)
+        {
+            if (!_enabled || __args == null || __args.Length == 0 || __args[0] == null) return;
+            try { OnTriggerEnd(__args[0]); }
+            catch (Exception ex) { Emit("scope_trace_error", -1, -1, "phase=trigger_postfix " + ex.Message); }
+        }
+
+        private static string TriggerNameOf(object trig)
+        {
+            try
+            {
+                var tt = trig.GetType();
+                const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                var n = tt.GetField("TriggerName", Any)?.GetValue(trig) as string;
+                if (n == null) n = tt.GetProperty("TriggerName", Any)?.GetValue(trig, null) as string;
+                return n ?? "?";
+            }
+            catch { return "?"; }
         }
 
         // LogManager.AddLogByCommandEnd(command, isStart)：Execute 返回后同步调用。
@@ -532,7 +577,7 @@ namespace Diceomancer.Coop.Plugin
 
         // ExecuteNewCommand 在 await Execute() 完成、CommandQueue.Remove 之后同步调用 CommandFinished()（此时 _executingCommand 已为 null）。
         // 只按捕获到的完成命令身份处理；其它命令不改变任何 Frame。
-        private static void CommandFinishedPostfix()
+        private static void CommandFinishedPostfix(object __instance)
         {
             if (!_enabled) return;
             object completed = _pendingExecuted;
@@ -540,6 +585,9 @@ namespace Diceomancer.Coop.Plugin
             if (completed == null)
             {
                 Emit("command_finished_no_identity", CurrentId, CurrentParent, "note=Execute 未运行(CheckIsValid=false)或无 Log 捕获；不改帧");
+                // r37：没有 Log 身份时，用"已在队列/正在执行"反推刚被移除的命令（通常是 CheckIsValid=false 被跳过的命令），
+                // 只做队列成员判定，不用时间。让它的 Scope 也能正确终态。
+                InferRemovedCommands(__instance);
                 return;
             }
 
@@ -551,6 +599,7 @@ namespace Diceomancer.Coop.Plugin
                     Emit("finish_complete_contradiction", f.Id, f.Parent,
                         "card=" + f.CardName + " enc=" + f.Encounter + " terminal=" + f.Terminal +
                         " state=" + StateOf(f) + " (迟到的 Finish 完成，不改终态)");
+                    OnCommandTerminal(completed, "completed");
                     return;
                 }
                 f.FinishCompleted = true;
@@ -558,8 +607,10 @@ namespace Diceomancer.Coop.Plugin
                     "card=" + f.CardName + " enc=" + f.Encounter + " source=" + f.Source +
                     " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
                     " hpOps=" + f.HpOps + " hpSet=" + f.HpSet + " hpDelta=" + f.HpDelta + " hpApply=" + f.HpApply +
-                    " controlSends=" + f.ControlSends + " finishObj=" + ObjId(completed));
+                    " controlSends=" + f.ControlSends + " finishObj=" + ObjId(completed) +
+                    " scope=" + ScopeTag(f.ScopeId) + " scopePendingCmds=" + ScopePendingCmds(f.ScopeId));
                 CloseFrame(f, "finish_complete");
+                OnCommandTerminal(completed, "completed");   // 只关闭 Frame；OperationScope 要等后代命令/Trigger/writer/pendingSend 全清零
                 return;
             }
 
@@ -571,18 +622,23 @@ namespace Diceomancer.Coop.Plugin
                     Emit("resolver_complete_no_finish", f.Id, f.Parent,
                         "card=" + f.CardName + " enc=" + f.Encounter + " source=" + f.Source +
                         " countered=" + (f.Countered ? "1" : "0") +
-                        " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") + " hpOps=" + f.HpOps);
+                        " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") + " hpOps=" + f.HpOps +
+                        " scope=" + ScopeTag(f.ScopeId));
                     CloseFrame(f, f.Countered ? "resolver_countered" : "resolver_no_finish");
                 }
                 else
                 {
                     Emit("resolver_complete_with_finish", f.Id, f.Parent,
-                        "card=" + f.CardName + " enc=" + f.Encounter + " finishState=" + FinishStateOf(f) + " (等 Finish 终态再关帧)");
+                        "card=" + f.CardName + " enc=" + f.Encounter + " finishState=" + FinishStateOf(f) + " (等 Finish 终态再关帧)" +
+                        " scope=" + ScopeTag(f.ScopeId));
                 }
+                OnCommandTerminal(completed, "completed");
                 return;
             }
 
-            Emit("command_finished_other", -1, -1, "type=" + completed.GetType().Name + " (不计入 Resolve/Finish)");
+            Emit("command_finished_other", -1, -1, "type=" + completed.GetType().Name + " (不计入 Resolve/Finish)" +
+                " scope=" + ScopeTag(ScopeIdOfCommand(completed)));
+            OnCommandTerminal(completed, "completed");
         }
 
         private static void WinPrefix(object __instance)
@@ -718,6 +774,9 @@ namespace Diceomancer.Coop.Plugin
                     // CleanupConfirmed 是后置事实：原清队方法已经跑完，所有它登记的 Finish 要么已终态、要么被确认丢弃。
                     _encounterCleanupConfirmed = true;
                 }
+
+                // r37：清队同样是被丢弃命令的终态（队列已无且非执行中 → cleanup_dropped）；正在执行的命令保持。
+                OnCleanupScopes(__instance);
             }
             catch (Exception ex) { Emit("cleanup_error", CurrentId, CurrentParent, "phase=postfix " + ex.Message); }
         }
@@ -796,7 +855,10 @@ namespace Diceomancer.Coop.Plugin
                 " controlSends=" + f.ControlSends + " frameWritersOpen=" + under +
                 " activeWriters=" + _writers.Count + " pendingSend=" + _hpPendingSend + " pendingApply=" + _hpPendingApply +
                 " hpAfterCloseSoFar=" + _hpAfterClose + " openFrames=" + _open.Count +
-                " encounterEnded=" + (_encounterEnded ? "1" : "0") + " cleanupConfirmed=" + (_encounterCleanupConfirmed ? "1" : "0"));
+                " encounterEnded=" + (_encounterEnded ? "1" : "0") + " cleanupConfirmed=" + (_encounterCleanupConfirmed ? "1" : "0") +
+                " scope=" + ScopeTag(f.ScopeId) +
+                " scopeClosed=" + (IsScopeClosed(f.ScopeId) ? "1" : "0") + " scopePendingCmds=" + ScopePendingCmds(f.ScopeId) +
+                " scopeWriters=" + ScopeActiveWriters(f.ScopeId) + " scopePendingSend=" + ScopePendingHpSend(f.ScopeId));
         }
 
         // ── Encounter 标签（本地诊断用；不是协议 EncounterId）────────
@@ -826,39 +888,51 @@ namespace Diceomancer.Coop.Plugin
         }
 
         // ── HP writer 租约（由 DamageEvents / EnemySync 调用；仅诊断计数）────
+        // r37：按唯一 lease ID 配对（Prefix 的返回值交给 Postfix），不再按 source 反查；并记录开租约时的 Scope/执行命令。
 
-        internal static void NoteHpWriterOpen(string source)
+        internal static int NoteHpWriterOpen(string source)
         {
-            if (!_enabled) return;
+            if (!_enabled) return 0;
             try
             {
                 Frame f = TopFrame;
+                OpScope s = CurrentScopeForHp();
                 var w = new WriterLease
                 {
                     Id = ++_nextWriter,
                     FrameId = f != null ? f.Id : -1,
                     Parent = f != null ? f.Parent : -1,
                     Source = source ?? "?",
-                    OpenedAt = CoopClock.Seconds
+                    OpenedAt = CoopClock.Seconds,
+                    Scope = s
                 };
                 _writers.Add(w);
+                if (s != null)
+                {
+                    s.ActiveWriters++;
+                    if (s.Closed)
+                        Emit("scope_activity_after_close", -1, -1, "scope=" + ScopeTag(s.Id) + " phase=hp_writer_open w=" + w.Id + " source=" + w.Source);
+                }
                 Emit("hp_writer_open", f != null ? f.Id : -1, f != null ? f.Parent : -1,
-                    "w=" + w.Id + " source=" + w.Source + " frame=" + w.FrameId + " activeWriters=" + _writers.Count);
+                    "w=" + w.Id + " source=" + w.Source + " frame=" + w.FrameId + " activeWriters=" + _writers.Count +
+                    " scope=" + (s != null ? ScopeTag(s.Id) : "unscoped") + (s != null ? " scopeWriters=" + s.ActiveWriters : "") +
+                    " exec=" + DescribeCommand(ExecutingCommand(HandlerInstance())));
+                return w.Id;
             }
-            catch { }
+            catch { return 0; }
         }
 
-        internal static void NoteHpWriterClose(string source)
+        internal static void NoteHpWriterClose(int leaseId)
         {
-            if (!_enabled) return;
+            if (!_enabled || leaseId <= 0) return;
             try
             {
                 int idx = -1;
-                for (int i = _writers.Count - 1; i >= 0; i--)
-                    if (string.Equals(_writers[i].Source, source, StringComparison.Ordinal)) { idx = i; break; }
+                for (int i = 0; i < _writers.Count; i++)
+                    if (_writers[i].Id == leaseId) { idx = i; break; }
                 if (idx < 0)
                 {
-                    Emit("hp_writer_close_unmatched", CurrentId, CurrentParent, "source=" + source + " (没有对应的打开记录)");
+                    Emit("hp_writer_close_unmatched", CurrentId, CurrentParent, "w=" + leaseId + " (没有对应的打开记录)");
                     return;
                 }
                 var w = _writers[idx];
@@ -867,11 +941,16 @@ namespace Diceomancer.Coop.Plugin
                 Frame owner = null;
                 for (int i = 0; i < _open.Count; i++) if (_open[i].Id == w.FrameId) { owner = _open[i]; break; }
                 bool frameStillOpen = w.FrameId < 0 || owner != null;
+                OpScope s = w.Scope;
+                if (s != null && s.ActiveWriters > 0) s.ActiveWriters--;
                 string ev = frameStillOpen ? "hp_writer_close" : "hp_writer_close_after_frame";
                 Emit(ev, owner != null ? owner.Id : w.FrameId, owner != null ? owner.Parent : w.Parent,
                     "w=" + w.Id + " source=" + w.Source + " frame=" + w.FrameId +
                     " dur=" + (CoopClock.Seconds - w.OpenedAt).ToString("0.000") +
-                    " frameStillOpen=" + (frameStillOpen ? "1" : "0") + " activeWriters=" + _writers.Count);
+                    " frameStillOpen=" + (frameStillOpen ? "1" : "0") + " activeWriters=" + _writers.Count +
+                    " scope=" + (s != null ? ScopeTag(s.Id) : "unscoped") +
+                    (s != null ? " scopeWriters=" + s.ActiveWriters + " scopeClosed=" + (s.Closed ? "1" : "0") : ""));
+                if (s != null) TryCloseScope(s, "hp_writer_close");
             }
             catch { }
         }
@@ -884,29 +963,41 @@ namespace Diceomancer.Coop.Plugin
             _hpProduced++;
             _hpPendingSend++;
             Frame f = TopFrame;
+            OpScope s = CurrentScopeForHp();
             if (f != null)
             {
                 f.HpOps++;
                 if (string.Equals(kind, "set", StringComparison.Ordinal)) f.HpSet++; else f.HpDelta++;
-                Emit("hp_event_produced", f.Id, f.Parent,
-                    "he=" + he + " kind=" + kind + " " + detail + " frame=" + f.Id + " enc=" + f.Encounter +
-                    " pendingSend=" + _hpPendingSend);
+            }
+            if (f == null && _lastClosedFrameId >= 0) _hpAfterClose++;
+
+            if (s != null)
+            {
+                // 归属来自**当前执行命令/当前 Trigger 派发**的 Scope，不来自时间或"最近关闭的帧"。
+                s.HpProduced++;
+                s.PendingHpSend++;
+                _hpEventScope[he] = s;
+                if (f == null && _lastClosedFrameId >= 0) s.HpAfterFrameClose++;
+                Emit("hp_event_produced", f != null ? f.Id : -1, f != null ? f.Parent : -1,
+                    "he=" + he + " kind=" + kind + " " + detail + " frame=" + (f != null ? f.Id : -1) +
+                    " scope=" + ScopeTag(s.Id) + " exec=" + DescribeCommand(ExecutingCommand(HandlerInstance())) +
+                    " trigDepth=" + _triggerStack.Count +
+                    (f == null && _lastClosedFrameId >= 0
+                        ? " afterFrameClose=1 lastClosedFrame=" + _lastClosedFrameId + " frameCloseAge=" + (CoopClock.Seconds - _lastClosedAt).ToString("0.000")
+                        : "") +
+                    " scopePendingSend=" + s.PendingHpSend + " globalPendingSend=" + _hpPendingSend + " enc=" + s.Encounter);
+                if (s.Closed)
+                    Emit("scope_activity_after_close", -1, -1, "scope=" + ScopeTag(s.Id) + " phase=hp_produced he=" + he + " kind=" + kind);
             }
             else
             {
-                if (_lastClosedFrameId >= 0)
-                {
-                    _hpAfterClose++;
-                    Emit("hp_event_after_close", -1, -1,
-                        "he=" + he + " kind=" + kind + " " + detail + " lastClosed=" + _lastClosedFrameId +
-                        " closeAge=" + (CoopClock.Seconds - _lastClosedAt).ToString("0.000") +
-                        " afterCloseTotal=" + _hpAfterClose + " pendingSend=" + _hpPendingSend);
-                }
-                else
-                {
-                    Emit("hp_event_produced", -1, -1,
-                        "he=" + he + " kind=" + kind + " " + detail + " frame=-1 pendingSend=" + _hpPendingSend);
-                }
+                // 没有可证明的因果上下文：标 unscoped_shared_write，绝不按时间归到上一张牌。
+                Emit("unscoped_shared_write", f != null ? f.Id : -1, f != null ? f.Parent : -1,
+                    "he=" + he + " kind=" + kind + " " + detail + " frame=" + (f != null ? f.Id : -1) +
+                    " exec=" + DescribeCommand(ExecutingCommand(HandlerInstance())) + " trigDepth=" + _triggerStack.Count +
+                    (_lastClosedFrameId >= 0 ? " lastClosedFrame=" + _lastClosedFrameId + " (仅记录，不据此归属)" : "") +
+                    " globalPendingSend=" + _hpPendingSend + " note=no_executing_registered_command_and_no_trigger_dispatch" +
+                    " stack=" + StackHint());
             }
             return he;
         }
@@ -943,16 +1034,24 @@ namespace Diceomancer.Coop.Plugin
         internal static void NoteHpSent(int he, bool ok)
         {
             if (!_enabled || he <= 0) return;
+            OpScope scoped;
+            _hpEventScope.TryGetValue(he, out scoped);
+            _hpEventScope.Remove(he);
             if (ok)
             {
                 _hpSent++;
                 if (_hpPendingSend > 0) _hpPendingSend--;
-                Emit("hp_event_sent", CurrentId, CurrentParent, "he=" + he + " ok=1 pendingSend=" + _hpPendingSend + " sentTotal=" + _hpSent);
+                if (scoped != null) { scoped.HpSent++; if (scoped.PendingHpSend > 0) scoped.PendingHpSend--; }
+                Emit("hp_event_sent", CurrentId, CurrentParent, "he=" + he + " ok=1 pendingSend=" + _hpPendingSend + " sentTotal=" + _hpSent +
+                    (scoped != null ? " scope=" + ScopeTag(scoped.Id) + " scopePendingSend=" + scoped.PendingHpSend : ""));
+                if (scoped != null) TryCloseScope(scoped, "hp_sent");
             }
             else
             {
                 _hpSendFailed++;
-                Emit("hp_send_failed", CurrentId, CurrentParent, "he=" + he + " ok=0 pendingSend=" + _hpPendingSend + " failedTotal=" + _hpSendFailed);
+                if (scoped != null) scoped.HpSendFailed++;
+                Emit("hp_send_failed", CurrentId, CurrentParent, "he=" + he + " ok=0 pendingSend=" + _hpPendingSend + " failedTotal=" + _hpSendFailed +
+                    (scoped != null ? " scope=" + ScopeTag(scoped.Id) + " scopePendingSend=" + scoped.PendingHpSend : ""));
             }
         }
 

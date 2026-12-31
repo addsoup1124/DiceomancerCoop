@@ -3,7 +3,7 @@
 非官方《Diceomancer》联机协作 + 自动玩家 mod 的源码仓库（仅供审阅/开发）。
 与 UltraPiggyStudio 无关；仓库**不包含**任何游戏本体文件、反编译源码、游戏 DLL 或本地化资源，也不包含运行日志/存档/配置。
 
-当前快照：2027-01-01，0.4.6.36，插件源码对应**诊断构建** `6954AFC1…`（r36，871,424 B，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），79 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§25 和 `docs/RESOLUTION-TRACE-FINDINGS.md`（r36 修正身份关联/清队后置确认/HP 阶段；首个反例：Finish 终态后 `CommandTriggeredRelic` 仍写共享 HP）。
+当前快照：2027-01-01，0.4.6.36，插件源码对应**诊断构建** `6B8EE68B…`（r37，886,272 B，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），79 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§26 和 `docs/RESOLUTION-TRACE-FINDINGS.md`（r37 新增 OperationScope 影子追踪：Finish 后 `CastCardFinished` 触发的遗物 HP 事件按入队/派发身份归回原出牌 Scope；命令/Trigger 之外的 HP 写入标 `unscoped_shared_write`，不按时间归属）。
 完整历史与最新实测状态见 [`docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`](docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md)（重点读 §18–§23），**给外部审阅者的一页摘要见 [`docs/REVIEW-BRIEF.md`](docs/REVIEW-BRIEF.md)**。
 
 ## 目录

@@ -290,3 +290,125 @@ B 第三张 Strike（击杀最后敌人）：
   但反例说明 Finish 终态不是 HP drain 屏障。下一步（r37，仍先诊断）应定义**外层操作作用域**（根出牌操作 + 所有 triggered relic/子解析直到作用域内
   不再有活跃 producer lease），在作用域边界而不是 Finish 边界统计 `ActiveHpWriters` / `PendingHpEvents`；再补 Running-at-cleanup、反制、GameOver、嵌套、过期帧样本。
   之后才考虑把这些事实写进协议不变量并开始 `ResolutionGroup` Shadow 收集器。
+
+---
+
+# 第五次诊断（r37，2027-01-01 00:54–01:02）：OperationScope 影子追踪与因果归属
+
+**目的**：按 GPT 对 r36 的复审，把事务边界从单张牌的 ResolveFrame 迁移到独立的 **OperationScope（外层操作作用域）**；本轮只做**影子追踪**，不改同步、不申请 Ticket、不做正式 ResolutionGroup。
+**构建**：最终插件 `6B8EE68BBF85DA873990BF550C208DB8A2A7CDCA9E84528670F9A22D67F20E70`（886,272 B；**17 个挂点**）；Core `FB98BE83…` 未变；79 tests passed。
+**两轮运行（均 2 人 LAN 双开、默认关闭的 `DICE_COOP_RESOLUTION_TRACE=1` 开启）**：
+- **r37a**：插件 `B6054A6FCCD910BB93BC7B77DE3A62411EBCF1DEE7F71942C6ED4DA765736992`（885,760 B），00:54:06–00:58:10，A/B 各 5 场胜利。归档 `build/incoming/fullauto-0.4.6.36-20270101-0054-r37-first/`（`A-host.log` 1,360,584 B SHA `496EA122…`；`B-client.log` 1,635,714 B SHA `6C74C1FA…`）。
+- **r37b**：最终构建 `6B8EE68B…`，00:58:38–01:02:06，A/B 各 4 场胜利。归档 `build/incoming/fullauto-0.4.6.36-20270101-0058-r37-final/`（`A-host.log` 1,199,661 B SHA `06DBB2CF…`；`B-client.log` 1,450,077 B SHA `8DDAF03A…`）。
+  与 r37a 的差异仅：`hp_event_sent` 的 scope 计数字段改为递减后取值；`unscoped_shared_write` 附加 `stack=` 调用栈提示。scope 评估逻辑相同。r37b 用于复核最终二进制；因果关系主证据来自 r37a（含更多样本）。
+**运行环境**：`DICE_COOP_AUTO=force`、`DICE_COOP_AUTOSTART=1`、`DICE_COOP_AUTOLINK=1`、`DICE_COOP_AUTO_TRAVEL_CLIENT=1`、`DICE_COOP_PLAY=2`、`DICE_COOP_ALLOW_DIRECT=1`、`DICE_COOP_RESOLUTION_TRACE=1`；r37a 用 TAG A/B + SAVE_TAG R37A/R37B；r37b 用 SAVE_TAG R37C/R37D。A 跑前临时 LAN、跑完已还原；无残留进程。
+
+## 对象层级（本轮实现）
+
+```
+OperationScope #S44  (root=CommandCastCard(Strike), enc=5004#2)
+├─ CommandCastCard                     cmd_terminal completed   (RootOperationCompleted=1)
+├─ CommandConstructCard                cmd_terminal completed
+├─ CommandTriggeredRelic  ← trigger#T93 (CastCard)             completed
+├─ CommandResolveCard                  cmd_terminal completed
+│  └─ ResolveFrame #4
+│     └─ CommandCardFinish             finish_complete → frame_closed（只关 Frame）
+├─ CommandTriggeredRelic  ← trigger#97 (CastCardFinished, 派发时执行命令=CommandCardFinish)
+│  └─ HP writer (scope=#S44, exec=CommandTriggeredRelic) → hp_event_produced afterFrameClose=1
+└─ scope_close_ready（cmds=6 completed=6, triggers=9, hpProduced=2, hpAfterFrameClose=1）
+```
+
+- `ResolveFrame` 仍只追踪一次 `CommandResolveCard` 到 Finish 完成/取消；**Finish 终态只关 Frame，不关 Scope**。
+- `OperationScope` 追踪一次根操作引起的完整触发链：根命令、所有后代命令（Resolve/Finish/TriggeredRelic/Construct…）、Trigger 派发、HP writer、待发送 HP 事件。
+- 归属规则（全部基于对象身份与创建时上下文，**不按时间/最新帧**）：
+  - 命令入队（`AddCommand`/`InsertCommand` 的 **Postfix**，先确认命令真的进入 `CommandQueue`）：`CommandCastCard`（唯一创建点 `CardManager.TryToUseCard`，玩家输入且要求 `!GetIsCommandBusy()`）→ 新 Scope；否则若当前有 Trigger 派发 → 继承该 Trigger 的 Scope，`parent=trigger#T…`；否则若 `_executingCommand` 已登记 → 继承其 Scope，`parent=command(type)`；否则 → 新 Scope（root=该命令）。
+  - Trigger 派发（`TriggerManager.AddTrigger` 的 Prefix/Postfix）：栈顶 Trigger 的 Scope → 否则当前执行命令的 Scope → 否则新 Scope（root=Trigger）。
+  - 命令终态：`CommandFinished` 按 r36 的完成身份标 completed；`CheckIsValid=false` 等没有 Log 身份的情况，用"已不在 CommandQueue 且不是 `_executingCommand`"反推（`cmd_terminal_inferred`，只做队列成员判定）；清队 → `cleanup_dropped`。
+  - HP：writer 开/关记录 Scope，租约改为**唯一 lease ID**（`Snap.TraceLease`）配对；HP 事件归属 `CurrentScopeForHp()` = 当前 Trigger 栈顶的 Scope，或当前执行命令登记的 Scope；找不到 → `unscoped_shared_write`（`lastClosedFrame` 只作参考，绝不据此归属）。
+  - 影子关闭：`RootCompleted && PendingCommands==0 && PendingTriggers==0 && ActiveWriters==0 && PendingHpSend==0` 首次全部成立 → `scope_close_ready` 并冻结；`PendingHpSend>0` 时记 `scope_close_blocked`（不按时间放行）；冻结后同 Scope 再有入队/Trigger/writer/HP 生成 → `scope_activity_after_close`（不重新打开）。
+- **引擎事实（已核对反编译源码）**：`TriggerManager.AddTrigger` 是**同步派发**（`CallTriggerEvent` 立即调用 `TriggerTargetPacks[].TriggerAction`），`TriggerManager`/`TriggerManagerAgent` 里都**没有触发队列**（Agent 只有 `List<TriggerTargetPack>` 注册表）。因此本引擎的 PendingTriggerWork 只有"正在派发中的回调"（`scopePendingTrig`）；"稍后才变成命令"的触发队列在样本中不存在。若将来某异步回调在没有执行命令时再 `AddTrigger`，它会成为**新的根 Trigger Scope**（或 HP 写记为 unscoped），不会被猜给上一张牌。
+- 新增/修改挂点：`AddCommand` Postfix、`InsertCommand` Postfix（新增）；`AddTrigger` Prefix+Postfix（原只有 Prefix）；`CommandFinished` Postfix 增加 `__instance` 并在无 Log 身份时 `InferRemovedCommands`；`CleanupPostfix` 追加 `OnCleanupScopes`；HP 四个阶段函数接入 Scope 归属；`NoteHpWriterOpen` 返回 lease ID、`NoteHpWriterClose(int)` 按 ID 关闭（`EnemySync.EmitHpSet` 与 `DamageEvents` 调用点相应改动）。只读诊断，未改同步/发送/时序。
+
+## 因果链实证（r37a，B 端 Scope `#S44`，完整摘录）
+
+```
+[t=52.313] scope_begin #S44 root=CommandCastCard(Strike) why=CommandCastCard_root_idle enc=5004#2
+[t=52.314] cmd_enqueue CommandCastCard via=AddCommand scope=#S44 parent=root exec=-
+[t=52.329] trigger_begin #T93 name=CastCard scope=#S44 parent=command exec=CommandCastCard(Strike)
+[t=52.329] cmd_enqueue CommandTriggeredRelic via=InsertCommand scope=#S44 parent=trigger#T93 ...
+[t=52.478] execute_start id=4 card=Strike scope=#S44
+[t=52.628] trigger_begin #T97 name=CastCardFinished scope=#S44 parent=command exec=CommandCardFinish(Strike)
+[t=52.628] cmd_enqueue CommandTriggeredRelic scope=#S44 parent=trigger#T97 exec=CommandCardFinish(Strike) scopePendingCmds=2
+[t=52.660] finish_complete id=4 → [t=52.661] frame_closed #4（scopeClosed=0, scopePendingCmds=1, scopeWriters=0, scopePendingSend=0）
+[t=52.727] hp_writer_open frame=-1 scope=#S44 exec=CommandTriggeredRelic
+[t=52.730] hp_event_produced he=10 kind=deltaBatch scope=#S44 exec=CommandTriggeredRelic
+           afterFrameClose=1 lastClosedFrame=4 frameCloseAge=0.069 scopePendingSend=1
+[t=52.733] hp_event_sent he=10 ok=1 scope=#S44
+[t=53.044] cmd_terminal CommandTriggeredRelic scope=#S44 reason=completed parent=trigger#T97 scopePendingCmds=0
+[t=53.045] scope_close_ready #S44 root=CommandCastCard(Strike) dur=0.731
+           RootOperationCompleted=1 PendingCausalCommands=0 PendingTriggerWork=0 ActiveHpWriters=0 PendingHpSend=0
+           cmds=6 cmdsCompleted=6 cmdsCancelled=0 triggers=9 hpProduced=2 hpSent=2 hpAfterFrameClose=1
+```
+
+- 关键：t=52.730 的 HP 事件归属 `#S44`，依据是 t=52.628 的入队事件（`parent=trigger#T97`，T97 是 `CastCardFinished`，派发时执行命令是 `CommandCardFinish(Strike)`，其 Scope 为 `#S44`），**不是**因为它在 Frame 4 关闭后 69ms 发生。Frame 4 关闭时 Scope 仍有 1 条 pending 命令，故 `scopeClosed=0`；直到该遗物命令 completed 才 `scope_close_ready`。
+- 这不是孤例：r37a B 有 **29 个** `root=CommandCastCard` 且含 trigger-parented `CommandTriggeredRelic` 的 Scope，其中 **14 个** `hpAfterFrameClose>0`；A 有 3 个此类 Scope（`hpAfterFrameClose=0`）。全量 Scope 中 `hpAfterFrameClose>0`：r37a A 6 / B 23；r37b A 4 / B 7（r37b 的这些属于 `CommandTriggeredRelic` 根或 `CommandStartBattlePhase` 根的 Scope；r37b 的 34 个 root=CommandCastCard 且含 trigger-parented relic 的 Scope 均 `hpAfterFrameClose=0`，属种子不同下的样本差异，未再次命中原反例）。
+
+## r37 计数
+
+| 事件/指标 | r37a A | r37a B | r37b A | r37b B |
+|---|---|---|---|---|
+| execute_start | 17 | 29 | 20 | 34 |
+| finish_complete | 15 | 24 | 17 | 33 |
+| finish_cancelled | 2 | 5 | 3 | 1 |
+| win_entered | 5 | 5 | 4 | 4 |
+| cleanup_begin / cleanup_confirmed | 5 / 5 | 5 / 5 | 4 / 4 | 4 / 4 |
+| scope_begin / scope_close_ready | 140 / 139 | 163 / 162 | 107 / 107 | 140 / 140 |
+| cmd_enqueue | 442 | 538 | 367 | 452 |
+| cmd_terminal（completed） | 440 | 536 | 367 | 452 |
+| cmd_terminal_cleanup | 7 | 16 | 10 | 8 |
+| cmd_terminal_inferred | 1 | 0 | 0 | 0 |
+| trigger_begin / trigger_end | 597 / 597 | 668 / 668 | 546 / 546 | 616 / 616 |
+| hp_event_produced | 20 | 50 | 21 | 35 |
+| hp_event_sent | 20 | 54（50+4 unscoped） | 21 | 35 |
+| unscoped_shared_write | 0 | 4 | 0 | 0 |
+| scope_activity_after_close | 0 | 0 | 0 | 0 |
+| scope_close_blocked | 0 | 0 | 0 | 0 |
+
+- r37a 结束时 A/B 各剩 1 个未关闭 Scope：`CommandWorldPhase`（A `#S140` / B `#S163`，`enc=2001#5`，当时各有 2 条 WorldPhase 后代命令 pending）——是我们在章节过渡尚未走完时关闭了游戏，不是追踪器遗漏；r37b 结束时全部闭合。
+- 父链（`cmd_enqueue` 的 parent）：r37a A root 92 / command 323 / trigger 27；B 100 / 368 / 70。r37b A 71 / 274 / 22；B 87 / 304 / 61。
+  `trigger_begin` 的 parent：r37a A root 48 / command 549；B 63 / 605；r37b A 36 / 510；B 53 / 563。
+- Scope root 的 `why` 只有 `idle_root` / `trigger_root_idle` / `CommandCastCard_root_idle` 三类；没有 `*_while_exec*`（没有"在执行中却当根"或"未登记执行命令"的模糊归属）。r37a A 75/48/17、B 71/63/29；r37b A 51/36/20、B 53/53/34。
+- `cmd_enqueue_rejected`（命令被 `isStopReceiveNewCommand` 拒绝、未入队，故不登记）：r37a B 29、r37b B 34；A 0。
+
+## 独立系统行为：`unscoped_shared_write`（r37a B 的 4 条）
+
+```
+[t=84.178] scope_close_ready #S62 root=CommandStartBattlePhase ... 全部 CloseReady 条件为 0
+[t=84.295] hp_writer_open w=16 source=set frame=-1 scope=unscoped exec=-
+[t=84.295] unscoped_shared_write he=12 kind=set enemy=1 section=0 value=24 frame=-1 exec=- trigDepth=0
+           lastClosedFrame=5（仅记录，不据此归属） note=no_executing_registered_command_and_no_trigger_dispatch
+[t=84.295] hp_event_sent he=12 ok=1（随后 echo_received/echo_result）
+... 同样 he=13/14/15：敌人 1 段 1/2/3 = 30/36/40
+```
+
+- 这 4 条发生在 `CommandStartBattlePhase` 的 Scope `#S62` 关闭后 **117ms**，当时 `_executingCommand` 为空、Trigger 派发栈为空；紧邻日志 `[敌人] 本机把怪 1 第 1 段血设成 24/24（怪总 77/130）…` 表明这是**新战斗敌人初始 HP** 的写入。
+- 按 GPT 要求，这种"无法证明因果上下文"的写入记 `unscoped_shared_write`，**不按时间归到上一张牌/上一 Scope**。它与 r36 的 `hp_event_after_close closeAge≈20s`（下一场初始化）同类，现在有了明确的因果标签。
+- r37b 最终构建没有出现 unscoped 写入（0），该事件不是每局都有；r37b 给该事件新增了 `stack=` 调用栈提示（跳出 ResolutionTrace/EnemySync/Sync/GameActionExecutor 等帧，保留最多 6 帧），但 r37b 未命中 unscoped，该提示尚未在日志中验证。
+
+## 异常检查
+
+两轮均为 0：`scope_trace_error`、`trigger_end_unmatched`、`cmd_terminal_unregistered`、`cmd_enqueue_duplicate`、`hp_writer_close_unmatched`、`finish_complete_contradiction`、`cleanup_error`、`hp_send_failed`。`cmd_terminal_inferred=1`（r37a A，`CommandIntentionTriggered scope=#S110`，CheckIsValid=false 的推断生效）。
+**残留联机问题**：r37a A 在 00:57:40/43 出现连续两次 `状态不一致 @#38/#39`（`本地 敌=1:27/132` vs `对方 敌=1:30/132`）并触发 1 次 `状态分叉`；r37b 两端均 0。仍是 r28–r31 已知的 HP/校验时点残余，与只读诊断无关。
+
+## 仍未覆盖 / 未证明
+
+- **触发遗物再生成后代命令**：两轮中 `parent=trigger` 且派发时执行命令为 `CommandTriggeredRelic` 的入队为 **0**。遗物命令内部只看到其它 Trigger 被派发（`CharacterLoseLife`/`EnemyHealthBarBreak`/`DamageBeenDealt` 等，`cmdsServed=0`）——Scope 继承正确，但"遗物→Trigger→孙命令"的链条未实测。
+- **PendingTriggerWork 的队列形态**：本引擎 `AddTrigger` 同步派发、无触发队列，样本里无法制造"命令队列空了但 Trigger 还排着"的状态；`scopePendingTrig` 只在派发调用栈内非零（随后回到 0 才重算 CloseReady）。
+- **非命令异步路径的共享写入**（r37a 那 4 条 unscoped）：尚未定位其生产者调用栈（r37b 的 `stack=` 未命中）；也尚不确定在协议上应归入 Encounter 初始化/基线还是一个新的操作。
+- 旧未覆盖项：Running-at-cleanup（r37 两轮 `finish_keep_running=0`）、反制（`countered_start=0`）、`CheckIsValid=false` 的 Resolve（`resolver_skipped=0`；只有 1 个 `CommandIntentionTriggered` 的 inferred）、GameOver 清队、真正嵌套帧、Spawn/AutoPlay、>20s 未关帧（`stale_frame_warning=0`）。
+
+## r37 结论
+
+- **OperationScope 影子追踪可行**：对象身份 + 入队/派发上下文把"Finish 后遗物 HP 事件"完整地归回原出牌 Scope（14 个 B 端 Scope 实证，含 `#S44` 全链），`Finish` 只关 Frame、Scope 直到所有后代命令/Trigger/writer/pendingSend 清零才关闭。
+- **`unscoped_shared_write` 机制按预期工作**：新战斗初始化的 4 条 HP 写入没有被按时间归到上一张牌。
+- **仍不冻结协议边界、不做正式 ResolutionGroup/Ticket**：Scope 的关闭条件目前只是诊断；unscoped 写入说明还存在不属于任何命令/Trigger 的共享写者，需要先定位并入模；远端 ACK 仍属之后的 Commit ACK 屏障。下一步 r38：优先用带调用栈的 unscoped 证据定位"命令外初始化写"的生产者，再决定它归入 Encounter 基线/初始化还是新的操作 Scope；随后补 Running-at-cleanup、反制、GameOver、嵌套与遗物孙命令样本。

@@ -2116,8 +2116,8 @@ namespace Diceomancer.Coop.Plugin
             // r30 @#76-#78 实测：B 的伤害已在本地结算，回传为有序动作时被自回声过滤丢弃；
             // 期间 A 的骰子设值（EnemyHpSet）插入同一段 → A 算出 4−4=0，B 被设成 4，差 4 血并升级分叉。
             // 只定序 HP 报文却不定序“出牌结算”本身，会制造新的语义分叉。恢复走 Control（原通道）。
-            // r36 诊断：HP 设值的事件生命周期（生成 → 发送）。只是记录，不改变发送时机/内容。
-            ResolutionTrace.NoteHpWriterOpen("set");
+            // r37 诊断：HP 设值的事件生命周期（生成 → 发送）。只是记录，不改变发送时机/内容。lease 按 ID 配对。
+            int hpLease = ResolutionTrace.NoteHpWriterOpen("set");
             try
             {
                 int hpEvent = ResolutionTrace.NoteHpSetSent(id, sectionIndex, value);
@@ -2131,7 +2131,7 @@ namespace Diceomancer.Coop.Plugin
                 });
                 ResolutionTrace.NoteHpSent(hpEvent, hpSent);
             }
-            finally { ResolutionTrace.NoteHpWriterClose("set"); }
+            finally { ResolutionTrace.NoteHpWriterClose(hpLease); }
             _hpEmitCount++;
 
             int cap = Math.Max(0, SectionMax(section));
