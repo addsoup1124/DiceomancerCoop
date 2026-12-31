@@ -1290,6 +1290,7 @@ namespace Diceomancer.Coop.Plugin
                 Count = count,
                 FromPeer = DiceCoopPlugin.LocalPeerIndex
             };
+            ResolutionTrace.NoteHostSnapshot(act);
             Sync.Send(act);
             Sent++;
             DiceCoopPlugin.Log?.LogInfo("[Coop][敌人] 广播敌人状态：" + snap);
@@ -2115,6 +2116,7 @@ namespace Diceomancer.Coop.Plugin
             // r30 @#76-#78 实测：B 的伤害已在本地结算，回传为有序动作时被自回声过滤丢弃；
             // 期间 A 的骰子设值（EnemyHpSet）插入同一段 → A 算出 4−4=0，B 被设成 4，差 4 血并升级分叉。
             // 只定序 HP 报文却不定序“出牌结算”本身，会制造新的语义分叉。恢复走 Control（原通道）。
+            ResolutionTrace.NoteHpSetSent(id, sectionIndex, value);
             Sync.Send(new EnemyHpSetAction
             {
                 EnemyId = id,
@@ -2233,6 +2235,8 @@ namespace Diceomancer.Coop.Plugin
 
             var rt = DiceCoopPlugin.Runtime;
             if (rt == null || rt.RosterCount <= 1) return ExecuteOutcome.Discarded;
+
+            ResolutionTrace.NoteHpApply("deltaBatch", fromPeer, enemyId, Math.Min(sectionsIn.Length, deltasIn.Length));
 
             // 本地已进战但暂存还没回放：先把进战前的变化量/设值按序全部回放，再应用这条实时伤害。
             if (!_replayingPending && _pendingHpOps.Count > 0 && AnyEnemy) ReplayPendingHpOps();
@@ -2519,6 +2523,8 @@ namespace Diceomancer.Coop.Plugin
             if (rt == null || rt.RosterCount <= 1) return ExecuteOutcome.Discarded;
 
             // 本地已经进战、但暂存队列还没回放：先把进战前的操作全部回放，再处理这条实时新操作。
+            ResolutionTrace.NoteHpApply("set", act.FromPeer, act.EnemyId, 1);
+
             if (!_replayingPending && _pendingHpOps.Count > 0 && AnyEnemy) ReplayPendingHpOps();
 
             if (act.FromPeer >= 0 && !BattleScope.SameBattleAs(act.FromPeer))

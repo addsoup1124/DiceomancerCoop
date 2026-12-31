@@ -23,6 +23,7 @@ namespace Diceomancer.Coop.Plugin
         internal static bool Send(object action)
         {
             if (action == null) return false;
+            ResolutionTrace.NoteControlSend(action);
 
             var rt = DiceCoopPlugin.Runtime;
             if (rt == null)

@@ -81,6 +81,7 @@ namespace Diceomancer.Coop.Plugin
         internal static bool Defer(CoopRuntime rt, object command, CommandPlayAction action)
         {
             if (Disabled || rt == null || action == null) return false;
+            ResolutionTrace.NoteRequest("defer", action, rt.IsHost);
             if (rt.IsHost) return false;                 // 房主是权威：自己那条不排队
             if (CommandSync.ApplyingRemote) return false; // 远端重建/放行中：不是玩家这一下
             if (action.Private) return false;             // 只动自己的手牌/骰子：不进通道
@@ -117,6 +118,7 @@ namespace Diceomancer.Coop.Plugin
         internal static bool Commit(CommandPlayAction play)
         {
             if (Disabled || play == null || play.ReqId <= 0) return false;
+            ResolutionTrace.NoteRequest("commit", play, false);
 
             Pending p;
             if (!_pend.TryGetValue(play.ReqId, out p))

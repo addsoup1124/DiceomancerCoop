@@ -203,6 +203,7 @@ namespace Diceomancer.Coop.Plugin
                 }
                 if (dels.Count > 0)
                 {
+                    ResolutionTrace.NoteHpDeltaBatch(snap.Id, secs.ToArray(), dels.ToArray(), snap.Cause);
                     // 仍走 Control 通道（第 30 轮回退有序 HP：见 EnemySync.EmitHpSet 注释）。
                     // 保留批动作本身：一次伤害的多段在同一消息里原子应用，不再逐段拆开。
                     Sync.Send(new EnemyHpDeltaBatchAction

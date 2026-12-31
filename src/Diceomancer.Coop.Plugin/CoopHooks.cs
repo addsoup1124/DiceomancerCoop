@@ -203,6 +203,8 @@ namespace Diceomancer.Coop.Plugin
             RestHooks.Install(harmony);
             // 倒下观战时看牌库/图鉴不能被“命令队列忙”静默丢掉（忙时排 SubCommandChangeUI）
             DownedUiHooks.Install(harmony);
+            // 第二轮架构定案第一步：只读 ResolutionTrace 诊断（DICE_COOP_RESOLUTION_TRACE=1 才启用）
+            ResolutionTrace.Install(harmony);
             // 换图（换章）时把倒下的人救起来 —— 必须在换图短休之前，好让大家都吃到换图回血
             MapChangeRevive.Install(harmony);
             HomeGate.Install(harmony);
