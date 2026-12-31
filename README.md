@@ -3,7 +3,7 @@
 非官方《Diceomancer》联机协作 + 自动玩家 mod 的源码仓库（仅供审阅/开发）。
 与 UltraPiggyStudio 无关；仓库**不包含**任何游戏本体文件、反编译源码、游戏 DLL 或本地化资源，也不包含运行日志/存档/配置。
 
-当前快照：2026-12-31，0.4.6.36，插件源码对应构建 `ED63BE93…`（847,360 B）+ Core `FB98BE83…`（144,384 B），79 条单元测试通过。
+当前快照：2027-01-01，0.4.6.36，插件源码对应**诊断构建** `60A3F534…`（857,088 B，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），79 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24 和 `docs/RESOLUTION-TRACE-FINDINGS.md`。
 完整历史与最新实测状态见 [`docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`](docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md)（重点读 §18–§23），**给外部审阅者的一页摘要见 [`docs/REVIEW-BRIEF.md`](docs/REVIEW-BRIEF.md)**。
 
 ## 目录

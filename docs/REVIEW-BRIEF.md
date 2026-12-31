@@ -1,7 +1,7 @@
 # REVIEW BRIEF — DiceomancerCoop 0.4.6.36（2026-12-31 快照）
 
 给外部审阅者（GPT）的一页版。完整历史在 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`，重点 §18–§23。
-源码对应：`DiceomancerCoop.dll` `ED63BE93…`（847,360 B）+ `Diceomancer.Coop.Core.dll` `FB98BE83…`（144,384 B）；79 tests passed。
+源码对应：插件**诊断构建** `60A3F534…`（857,088 B，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；79 tests passed。r32–r35 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，第二轮/第三轮架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24。
 
 ## 1. 系统模型（务必先理解）
 

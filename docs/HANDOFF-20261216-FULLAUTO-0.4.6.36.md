@@ -6,7 +6,8 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **847,360 B / SHA256 `ED63BE930EA440A3B156455EC7A18EFDEE25C62FFE568417A0EC8B47BCA07B4E`**（第 31 轮，2026-12-31 23:32 起双开运行中，见 §23；**HP 有序发送已回退 Control**，保留原子批动作 + 采样前 flush；79 tests passed）
+- 当前最新源码构建：`DiceomancerCoop.dll` **857,088 B / SHA256 `60A3F534A8D321FEAAE473A7F59716A00408A5FB7A9FAB867164EF02474A4D00`**（第 35 轮**诊断构建**，2027-01-01 00:27 双开跑过、已关闭归档；见 §24；含默认关闭的 `ResolutionTrace` 只读诊断，**同步行为未改**；79 tests passed）
+  - 上一个非诊断完整包构建：`ED63BE93…`（第 31 轮，857…→847,360 B；含 HP 有序回退 Control、原子批动作 + 采样前 flush；已打进完整包）。诊断构建 `1C7B439D` / `1DFAAB04` / `17A282A4` / `60A3F534` 都**没有进完整包**。
   - 第 28 轮 `2BC37EA7…`：HP 设值/单段变化量改走有序动作（验证发现单段有序仍会在多段伤害时错位，见 §22.3）
   - 第 26 轮 `6AE0A76D…`：倒下观战看牌库/图鉴的 UI 排队补丁（r26/r27 已跑，钩子安装成功但缺手动点击样本）
   - 第 24 轮 `7E07DD94…`：进战前 HP 设值+伤害变化量暂存回放（设值路径已在 r23/r26 实测，变化量路径尚未实测命中）、商店去保留金、LootClicker 每界面重置+15s 重试；见 §20
@@ -18,6 +19,7 @@
   - 第 11 轮（已验证）：职业机制决策（狂野/复仇/召唤/耗竭/保留/装载/建造）+ 战损/格挡估值；见 §12
   - 第 10 轮：CareerDiag 诊断 + UnityPy 本地化表见 §11
   - `Diceomancer.Coop.Core.dll` **144,384 B / `FB98BE8380BC4F548DFF0B3978C231CDBD367C61C03408F7F74E49C91E77A744`**（第 30 轮新增 `BeforeCheckpointSample` 事件，见 §23；Core 已变，两端与包内一致）
+- **GitHub 仓库**：https://github.com/addsoup1124/DiceomancerCoop （账号 **addsoup1124**，id 304727122；不是重名的 `Addsoup`）。对交接时 main = `c18efba9a08731a30288a75a1686e0b76e8bf0d9`（提交作者/提交者均已是 `addsoup1124 <304727122+addsoup1124@users.noreply.github.com>`）。仓库只含我们自己的源码、tests、docs、7 张 UI PNG、第三方 `lib/LiteNetLib.dll`；**不含**游戏 DLL/反编译/本地化/日志/cfg/存档/zip。详见 §24.8。
 - 最新 `843B…`（第 9 轮）已部署 A/B 并跑过 21:17–21:20 双开：规划器/目标/骰子血段决策均生效，规划出牌失败 0 次、状态分叉 0 次（详见 §10）；A/B 已关闭、A 配置已恢复。
   `ADBE…` 21:12–21:16 跑过（规划目标生效；骰子 Roll 估值当时有 bug 已修；B 侧规划失败 2 次已修）；`ABFA…` 20:54–20:58 跑过（规划器首次运行成功，见 §9.9）；
   `F386…` 只编译+79 tests，随后部署跑过 20:31–20:34 双开（发现复活后不恢复、CommandBattleOver 卡队列）；
@@ -32,6 +34,7 @@
   `485B…` 在 00:49–00:51 验证过快照门；
   79 tests passed。A/B 实例已正常关闭，A 配置已恢复。
 - 当前完整包 `build\dist\DiceomancerCoop-0.4.6.36-full.zip` **已于第 31 轮重打**：1,184,455 B / zip SHA256 `240AA5F81A303E9CC3E4715DBC8F6E6819A7DDFEE433581CB20988C0689813FF`，内含插件 `ED63BE93…` + Core `FB98BE83…`；备份：`build/backups/DiceomancerCoop-0.4.6.36-full.pre-r31-20261231.zip`（第 29 轮包），更早见 §22.7 / §20.7。
+  - **r32–r35 只加诊断（ResolutionTrace，默认关闭），未改同步/未重打 zip**；要出包需等架构改动落地并验证后再打（或单独把诊断开关一起打进包）。
 - A 配置已恢复正常（`UseSteam=true / SteamMode=GameAppId`）；B 保持 LAN。
   下次测试若临时改 A，测试后仍要恢复 `build\tmp\dualtest-stage1-20261215\diceomancer.coop.cfg.A.before`。
 - 长跑的两个 Diceomancer 进程已正常关闭；下次部署前仍应检查。
@@ -1083,3 +1086,85 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 ### 23.6 完整包重打（第 31 轮）
 - 包内插件 `ED63BE93…`（847,360 B）+ Core `FB98BE83…`（144,384 B）；VERSION.txt 已更新（through round 31；记录有序 HP 回退原因、r31 只做 2 场 sanity、残余问题）；zip **1,184,455 B / SHA256 `240aa5f81a303e9cc3e4715dbc8f6e6819a7ddfee433581cb20988c0689813ff`**；27 文件与磁盘一致；`.sha256.txt` 已更新。
 - 备份：`build/backups/DiceomancerCoop-0.4.6.36-full.pre-r31-20261231.zip`（第 29 轮包，含旧 Core `D457…` 与插件 `092A…`）；更早 `pre-r29-…`、`pre-r26-…` 等仍在。
+
+## 24. 第 32–35 轮（2027-01-01 00:08–00:30）：共享结算架构定案 + ResolutionTrace 只读诊断 + GitHub 仓库
+
+> 本节优先于 §23。**目前只做诊断，没有开始 ResolutionGroup/Ticket 收集器，也没有再改同步行为**；诊断构建均默认关闭，不带 `DICE_COOP_RESOLUTION_TRACE=1` 时与 r31 行为一致。
+
+### 24.1 架构定案（与 GPT 两轮讨论后的结论；后续实现照此）
+- **不能只把 HP 报文塞回有序动作**（r30 实测：B 本地先结算伤害 + A 的骰子设值交错 → A 0、B 4，真实分叉）。最终方向：**B 为主（来源端本地实时结算，只把已算出的共享结果提交）+ C 为辅（按事务/Revision 校验）+ 每 Encounter 串行化共享结算（Ticket）**；不选 A（整条 CommandCastCard 两端重放，私有手牌/动画/幽灵牌问题多）。
+- **四个概念严格分开**：`RequestId`（请求去重）、`TicketId`（房主按 Encounter 发的执行许可，FIFO）、`ActionLog seq`（房主对 Commit 分配的全局提交序）、`WorldRevision`（房主独占的 Encounter 共享状态版本）。Ticket 在结算前发，Commit seq 在结果上传+房主验证后才分配。
+- **房主本地出牌也必须排队**（`RequestCast.Defer` 现在对 `rt.IsHost` 直接返回 false → 要改）；不同 Encounter 可并行持不同 Ticket。**客户端当前是拦截等待型**（`RequestCast.Defer` 拦下 → 房主确认才入队执行），不是本地先执行；不要改错方向。
+- **高层操作一个 Ticket**（主动出牌、主动遗物、至尊骰/数值界面、敌方回合等各有入口）；`EnemyHpSetSync`/`DamageEvents` 只是低层收集器，不能自己发 Ticket/Control。一笔操作的根 `CommandResolveCard` 与它产生的所有子结算（复制/生成/连锁）同属一个 `ResolutionGroup`；不同玩家独立点击的连续两张牌仍是两个 Ticket。
+- **反制/早退/嵌套**：反制需等 `CardBeenCountered()` 异步完成；`CheckIsValid=false` 直接标跳过（不启动执行、不建 Frame）；异常但已有共享写入要提交部分结果或强制恢复；子 `CommandResolveCard` 计入 `PendingResolvers`，根操作结束后全部子结算也完成才可密封。`CommandCardFinish` 只做私有收尾。
+- **严格 CloseReady（当前定案）**：
+  ```
+  CloseReady = AllResolversTerminal && AllFinishTokensTerminal
+            && ActiveHpWriters == 0 && PendingHpEvents == 0
+            && (OuterOperationCompleted || (EncounterEnded && EncounterCleanupConfirmed))
+  ```
+  - `AllResolversTerminal`：所有关联 `CommandResolveCard` 异步任务已完成或确认取消；
+  - `AllFinishTokensTerminal`：每个预期 Finish 都完成或确认不可能执行；
+  - `EncounterCleanupConfirmed`：战斗收尾**确认清掉/丢弃**未执行的 Finish 命令，不只是开始播胜利流程；
+  - `ActiveHpWriters==0`：无仍可能产生 HP 事件的生产者（用登记/lease，**不要固定延迟**）；`PendingHpEvents==0`：已产生 HP 事件全部收集；
+  - **EncounterEnded 不是无条件清零**：Finish 生命周期 `Created → Queued → Running → Completed`（Queued 可 `Cancelled`）；Win 时只有清队确认丢弃的 Queued 才能取消；Running 必须等完成；不知为何没执行的保留 Pending、阻止提交。
+- **校验语义（C）**：只在共享事务 Commit + Revision 推进后校验（`CombatResolutionAction` 触发 Checkpoint）；`CommandPlay`/`TurnReady`/纯表现动作**不再采共享世界 checkpoint**；Checkpoint 增加 EncounterId / WorldRevision / Comparable / Phase；仅当双方同 Encounter、同 Revision、都 Active 且完成该 Revision 才比较；拆 `CombatCheckpoint`（敌人）与 `MapCheckpoint`（地图）；`DivergenceThreshold` 注释写 1、默认 2 要统一（revision 语义落地后可取 1，同 revision 一次不一致就保留完整转储）。`BeforeCheckpointSample` 保留作采样前 flush 挂点。
+- **Encounter 身份与过渡**：`EncounterId = RunId + NodeKey + Generation`（房主签发/维护 generation）；显式阶段 `Entering / Active / Exiting / Transitioning / Outside`；Entering 等双方建立身份+敌人基线+Initial Revision 后才 Active；Active 期**禁止房主 EnemySync.Tick 全量 HP 覆盖**（快照只允许用于进入/恢复，带 EncounterId+Revision/RecoveryEpoch，旧 Revision 拒收）；跨图拆图期间不比较地图/敌人。迟到者：等当前 Ticket 完成+暂停发券 → Coordinator（必须有敌人对象的参与者）发基线 → 新玩家 ACK → 加入 Active → 恢复队列。
+- **共享写入者归属**：EnemyHpSet/EnemyHpDeltaBatch/敌人状态/意图/敌人 Buff-Debuff/召唤-死亡/IntentionPick 等进 Encounter Transaction；EnemyScale（开局基线 / 战斗中人变用系统事务）、EnemyScaleAck 仅回执；Ascension/RuleValues 走 RunRevision + Run 屏障；Map/MapTape/NodeDone 走 RunProgress/Map 独立版本；PlayerState/位置/TurnReady 保持 Control；Revive 独立协议但复活后必须重新完成 Encounter 注册/基线；**EnemyPhaseTicket + EncounterDriver/ReplicaMode**：Driver 负责共享敌方 AI 状态并提交，客户端保留本地玩家侧敌方回合效果（玩家 HP/格挡/负伤/受击动画）——**敌方 AI 如何拆共享/私人结果尚未定案，未验证前不能直接关闭客户端敌方回合**。
+- **`Sync.SendOrdered` 保持不用作新事务提交入口**（它失败会回退 Control；Commit 必须失败即保持租约/拒绝/重同步，不能静默降级）。
+
+### 24.2 ResolutionTrace 诊断器（`ResolutionTrace.cs`，只读、默认关闭）
+- 开关：环境变量 `DICE_COOP_RESOLUTION_TRACE=1`；日志前缀 `[Coop][追踪]`，格式 `ev=… id=… parent=… peer=… t=… enc=… card=…`。默认关闭时各 Note 函数直接返回，**不改变同步/游戏逻辑**。
+- 当前挂点（r35 起 10 个）：
+  1. `CommandResolveCard.CheckIsValid` postfix → `check_valid`
+  2. `CommandResolveCard.Execute` prefix → `execute_start`（建帧、绑定 Encounter）
+  3. `CommandResolveCard.CardBeenCountered` prefix → `countered_start`（标记 Countered，不弹帧）
+  4. `CommandCardFinish` 构造函数 prefix → `feedback_complete`（Frame：FeedbackDone/FinishCreated）
+  5. `CommandCardFinish.Execute` prefix → `finish_execute_start`（FinishRunning）
+  6. `Trigger.TriggerManager.AddTrigger` prefix（仅 `TriggerName=="CastCardFinished"`）→ `card_used_trigger`（**只记里程碑，不再作关闭**；`TriggerName` 是字段不是属性）
+  7. `Command.PlayerCommandHandler.CommandFinished` postfix → `finish_complete`（**统一 Finish 完成标记**；它在 `await Execute()` 完成且 `CommandQueue.Remove` 后同步调用）；无 Finish 的 resolver 记 `resolver_complete_no_finish`
+  8. `BattleOverResolveAndCleanAllCommand` prefix → `battle_over_cleanup`（扫描 CommandQueue：非当前 `_executingCommand` 的 `CommandCardFinish` 帧 → `finish_cancelled reason=battle_over_cleanup`；正在执行的 → `finish_keep_running`）
+  9. `GameOverAndCleanAllCommand` prefix → 同上 `reason=gameover_cleanup`
+  10. `Combat.BattleWorld.BattleManager.Win` prefix → `win_entered`（标记 Encounter 关闭；不在这里取消 Finish）
+- 记录点（由同步代码调用）：`RequestCast.Defer/Commit`（request_defer/commit）、`Sync.Send`（仅帧内记 `control_send_in_resolve`）、`EnemySync.EmitHpSet`（hp_set_sent）、`DamageEvents` 批发送（hp_delta_batch_sent）、`ApplyHpSet/ApplyHpDeltaBatch`（hp_apply_in_window）、`EnemySync.Tick` 房主全量快照（host_snapshot_send）。
+- Encounter 标签：`node#gen`（`EnsureEncounter` 在 Execute 时按当前节点/是否 closed 递增）；HP 事件只归当前帧的 Encounter；跨场后 `enc` 变化。
+
+### 24.3 r32–r35 实测证据（全部 2 人 LAN 双开，日志归档在 `build/incoming/`）
+- **r32（插件 `1C7B439D6C6FC5DBC3E7DF14C4333DC17392D4EA429F7D6B2B0BF23FA036CEE4`，852,480 B；归档 `...-20260101-0008-r32-trace/`）**：以 `CommandCardFinish` 构造为 `feedback_complete` 关闭帧 → **HP 批次延迟 17–253ms 才发出，id=-1 脱离原帧**：
+  - A StoneAxe：feedback_complete 40.986 → hp_delta_batch 41.007（+21ms，deltas=0:4）；A Javelin：72.277 → 72.530（+253ms，deltas=2:2）；B Strike：54.917 → 54.934（+17ms，deltas=2:4）。
+  - 客户端 B Strike 在 resolve 帧内发的是 `EnemyHpSet`（hp_set_sent x2 + EnemyHpSetAction x2），同帧还夹着 EnemyScaleAckAction（回执，不是变更）。
+  - 帧外 HP 写入：A 在首张 execute_start 之前已有 hp_set_sent id=-1（骰子/遗物/敌方回合/初始化来源）→ Ticket 必须在高层入口申请。
+  - r32 也有一次旧类不一致 @#4：本地 `敌=1:2/40` vs 对方 `敌=分场`（同场心跳问题，未解）。
+  - 该轮空闲内存降到 ~600MB 后主动关闭，仅约 80 秒样本。
+- **r33（`1DFAAB0400C4CD96CABC29EF7527DD32B7FE408ADA4CBCEFE26DAB16D1464AEE`，854,016 B；归档 `...-20260101-0016-r33-trace/`）**：新增 `CommandCardFinish.Execute` 前缀 + `AddTrigger("CastCardFinished")`；但 `TriggerBase.TriggerName` 是字段、用 GetProperty 读成 null → `card_used_complete` 从未触发、帧永不弹出、26 秒后的 HP Set 被错归旧帧（诊断器 bug，已修）。
+- **r34（`17A282A48F018E68CCB894D9DBA40749DAC3F5EFCCBF9DB1C6366DEEF0234B5B`，854,016 B；归档 `...-20260101-0018-r34-trace2/`）**：修正字段读取并保留帧到 `finish_execute_start`/`card_used_complete`：
+  - 正常牌顺序：`feedback_complete → HP 事件 → finish_execute_start ≈ card_used_complete`；A StoneAxe feedback 39.504 → hp_delta 39.528（id=1）→ finish_execute_start 39.593 → card_used_complete 39.595；A Dice feedback 70.528 → hp_set 70.806（id=3）→ finish 71.233 → used 71.269；B Strike feedback 22.593 → hp_delta 22.617 → finish 22.682 → used 22.684。**⇒ 正常路径最后由 `CommandCardFinish.Execute` 完成（或 CardUsed 完成）覆盖 HP 事件；r32 的延迟批次在 Finish.Execute 之前已发出。**
+  - **击杀路径没有 Finish.Execute**：B 第 3 张 Strike 击杀最后敌人：execute_start 25.463 → feedback 25.530 → hp_delta 25.557（id=3）→ `Win()` 25.986 → 领奖 26.425；无 finish_execute_start/card_used_complete。r34 计数 A 4/4/4/4，B 10/10/8/8 → 2 个 resolve 被战斗结束跳过 Finish。残留帧导致 26 秒后新战斗 hp_set 被错归 id=3（诊断局限）。
+  - r34 约 90 秒内无 `状态不一致`/`状态分叉` 日志。
+- **r35（当前诊断构建 `60A3F534A8D321FEAAE473A7F59716A00408A5FB7A9FAB867164EF02474A4D00`，857,088 B；归档 `...-20260101-0027-r35-fixlifecycle/`）**：按严格版实现 Finish 生命周期 + 清队取消 + CommandFinished 完成 + Encounter 标签：
+  - 计数：A `execute_start=5 / feedback=5 / finish_execute_start=4 / finish_complete=4 / finish_cancelled=1 / finish_keep_running=0 / win_entered=2 / battle_over_cleanup=2`；B `7/7/6/6/1/0/2/2`；`resolver_complete_no_finish=0`；无状态不一致/分叉。
+  - 正常牌 `finish_complete` 带正确 enc/hpOps，例 A `id=1 StoneAxe enc=5000#1 dur=0.205 hpOps=1 controlSends=2`；B `id=2 Strike enc=5000#1 dur=0.198 hpOps=1 controlSends=2`。
+  - 击杀牌：B `finish_cancelled id=3 Strike enc=5000#1 reason=battle_over_cleanup dur=0.140 hpOps=1`，随后 `battle_over_cleanup queuedFinishes=1 running=0 cancelled=1 enc=5000#1`；`win_entered enc=5000#1 openFrames=0`。A 同样：`id=5 StoneAxe enc=5004#2 ... hpOps=1`；`queuedFinishes=1 running=0 cancelled=1`。
+  - **清队先于 Win 日志约 0.38 秒**（B 25.508 cleanup → 25.890 win；A 80.541 → 80.924）→ `EncounterEnded`/`EncounterCleanupConfirmed` 不能要求“先 Win 再取消”，只要求二者最终成立。
+  - 跨战斗：旧帧清队后 `openFrames=0`，下一场新帧用新 `enc`（如 5004#2），未见 HP 事件归到下一场。
+  - **未覆盖**：`finish_keep_running=0`（Running 中清队）；非 Casted（Spawn/Copy/Util）牌未出现；反制 0；GameOver 清队未出现；嵌套/连续多帧未出现。仍需 r36 专门样本，**在此之前不实现正式 ResolutionGroup 收集器/Ticket**。
+- r31 最终结果补记：23:32–23:39 共 5 场胜利；A 23:37:33 倒下，B 23:38:59 也倒 → 全灭；全程 `状态不一致=0 / 状态分叉=0`；`已倒下且命令忙=0`（UI 钩子仍无点击样本）。日志 `...-20261231-2332-r31-revert5/`。
+
+### 24.4 接下来（r35 后的优先顺序）
+1. **r36 只做诊断**：补 Running-at-cleanup、非 Casted（Spawn/Copy/Util）、反制、GameOver 清队、嵌套/连续多帧五类样本；确保 Finish 生命周期闭合且不误取消。可考虑对 `CheckIsValid=false` 也记 `resolver_skipped`。
+2. 通过后把这些事实写进协议不变量文档（CloseReady / Finish 状态机 / HP drain 定义 / Encounter 终止顺序），再开始 `ResolutionGroup` Shadow 收集器（只收集、不改发送）；按 GPT 顺序：TicketCoordinator → CombatResolutionAction → 收集器化 EnemySync/Active 禁快照覆盖 → EnemyPhaseTicket/ReplicaMode → EncounterJoin/Baseline/Revision → 停旧 HP Control。**当前禁止直接改同步行为**。
+3. 旧账仍挂：DownedUiHooks 手动点击样本；纯变化量进战前暂存样本；状态不一致的显式 EncounterId/心跳改造；3/4 人、Steam 跨机、完整通关；Scarecrow/Construct/Loaded/Summon/能力牌入推演；遗物/抓牌/商店价值决策（DecisionRecord + Shadow Mode，P2）。
+
+### 24.5 当前构建、部署与现场（写交接时）
+- A/B 部署：插件 `60A3F534…`（857,088 B，诊断构建，默认关闭 trace）+ Core `FB98BE83…`（144,384 B）；79 tests passed；无残留 Diceomancer 进程；A 配置已还原 Steam/GameAppId；r35 已关闭并归档（`...-20260101-0027-r35-fixlifecycle/`）。
+- 完整包/zip 仍为 r31：插件 `ED63BE93…`（847,360 B）+ Core `FB98BE83…`；zip 1,184,455 B / `240aa5f8...`；**r32–r35 诊断构建未打 zip**。后备备份见 §23.6。
+- 诊断构建哈希：r32 `1C7B439D…`、r33 `1DFAAB04…`、r34 `17A282A4…`、r35 `60A3F534…`（完整值见 §24.3）。
+
+### 24.6 GitHub 仓库与账号（重要）
+- 正确账号：**addsoup1124**（显示名 addsoup，id 304727122）；**`Addsoup`（id 8295617）只是重名的陌生人账号，不是用户的老号**。
+- 仓库：https://github.com/addsoup1124/DiceomancerCoop （public，2026-12-31 建，描述 "Unofficial Diceomancer co-op + autopilot BepInEx mod (0.4.6.36 review snapshot)"）。
+- 初始错误：本地 git 用了 `8295617+Addsoup@users.noreply.github.com` → 4 个提交被 GitHub 归到陌生人 `Addsoup`。已把全部提交作者/提交者改写为 `addsoup1124 <304727122+addsoup1124@users.noreply.github.com>` 并 `--force-with-lease` 强推；GitHub commits API 已核对 author/committer 均为 addsoup1124。**contributors 统计/侧栏曾仍显示缓存里的 Addsoup（contributions:1）**，属 GitHub 统计缓存；若长期不刷新需再处理。
+- 当前 main：`c18efba9a08731a30288a75a1686e0b76e8bf0d9`（diag r35 + findings）；历史（重写后）：`2c9c2c3` 初始源码快照、`5b7acb2` 第二轮追问、`7963ef7` diag r32、`70d2908` diag r34、`c18efba` diag r35。本地干净仓库：`D:\deepseek-harness\default-workspace\diceomancer-coop\github-export\DiceomancerCoop`（remote `https://github.com/addsoup1124/DiceomancerCoop.git`，git config user.name=addsoup1124 / user.email=304727122+addsoup1124@users.noreply.github.com）；推送使用本机 Git Credential Manager 缓存的凭据，无需 gh CLI。
+- 仓库内容：`src/Diceomancer.Coop.Core`、`src/Diceomancer.Coop.Plugin`（含 ui PNG、ResolutionTrace.cs 等）、`tests`（79 passed）、`lib/LiteNetLib.dll/xml`（MIT 第三方）、`docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`、`docs/REVIEW-BRIEF.md`、`docs/ARCH-REVIEW-FOLLOWUP.md`、`docs/RESOLUTION-TRACE-FINDINGS.md`、`DESIGN.md`、`README.md`、`VERSION.txt`、`.gitignore`。**不含**游戏文件/反编译/本地化/游戏 DLL/BepInEx 二进制/日志/cfg/存档/截图/zip。未选开源许可证（README 注明公开仅供审阅）。
+- 给 GPT 的关键文档：`README.md` → `docs/REVIEW-BRIEF.md` → `docs/HANDOFF…` §18–§24 → `docs/ARCH-REVIEW-FOLLOWUP.md` → `docs/RESOLUTION-TRACE-FINDINGS.md`（r32/r34/r35 证据与修正后的 CloseReady 讨论）。
+- 维护：以后在干净仓库提交前确认 `git config user.name`/`user.email` 是 addsoup1124 的 noreply；push 用 `git push origin main`（重写历史才用 --force-with-lease）。
