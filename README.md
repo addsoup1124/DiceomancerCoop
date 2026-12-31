@@ -49,6 +49,8 @@ dotnet build src/Diceomancer.Coop.Plugin/Diceomancer.Coop.Plugin.csproj -c Relea
 
 请直接看 [`docs/REVIEW-BRIEF.md`](docs/REVIEW-BRIEF.md)，里面列了关键文件、行号、r28–r31 的关键日志片段和 5 个待回答的问题。
 
+第二轮（对第一轮 GPT 评审的核对与追问）：[`docs/ARCH-REVIEW-FOLLOWUP.md`](docs/ARCH-REVIEW-FOLLOWUP.md)。
+
 ## 许可证 / 清理说明
 
 - 本仓库暂未选择开源许可证；目前公开仅供审阅与参考，在明确许可证前默认保留所有权利，请勿再分发或商用。
