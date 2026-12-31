@@ -1,0 +1,150 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Diceomancer.Coop.Plugin —— BepInEx 插件本体。
+    Harmony 前缀补丁只做"改返回值"这种最小侵入的事，绝不重写游戏流程。
+
+    编译前必读（README.md 的"编译前置条件"）：
+      - 必须把 BepInEx 解包到游戏根目录，跑过一次；
+      - 必须把游戏目录写进 GameDir，或用环境变量 DICEOMANCER_DIR 指定。
+  -->
+  <PropertyGroup>
+    <!--
+      必须是 netstandard2.1：这游戏是 Unity 2021+，Managed 里的 UnityEngine.CoreModule /
+      UnityEngine.UI / Unity.TextMeshPro 全部引用 netstandard 2.1.0.0（游戏自带 netstandard.dll
+      的 Assembly 版本就是 2.1），定成 netstandard2.0 会直接 CS1705。
+    -->
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>DiceomancerCoop</AssemblyName>
+    <RootNamespace>Diceomancer.Coop.Plugin</RootNamespace>
+    <Version>0.2.0</Version>
+    <DebugType>portable</DebugType>
+    <NoWarn>$(NoWarn);CS1591;CS0436</NoWarn>
+
+    <!--
+      Steam 好友联机**默认开启**（理由同 Core.csproj：TestHarness 会把 Core 重编成不含
+      Steam 的版本，静默破坏 Steam 联机）。只有显式 `-p:NoSteam=true` 才关掉。
+    -->
+    <NoSteam Condition="'$(NoSteam)' == ''">false</NoSteam>
+    <DefineConstants Condition="'$(NoSteam)' != 'true'">$(DefineConstants);STEAM_BUILD</DefineConstants>
+    <ExtraDefines Condition="'$(ExtraDefines)' == ''"></ExtraDefines>
+
+    <!-- 游戏安装目录：(1) -p:GameDir=... (2) 环境变量 DICEOMANCER_DIR (3) 下面这行的默认值 -->
+    <GameDir Condition="'$(DICEOMANCER_DIR)' != ''">$(DICEOMANCER_DIR)</GameDir>
+    <GameDir Condition="'$(GameDir)' == ''">D:\SteamLibrary\steamapps\common\DICEOMANCER</GameDir>
+
+    <!-- BepInEx 解包目录，默认在游戏根目录下 -->
+    <BepInExCoreDir Condition="'$(BEPINEX_CORE_DIR)' != ''">$(BEPINEX_CORE_DIR)</BepInExCoreDir>
+    <BepInExCoreDir Condition="'$(BepInExCoreDir)' == ''">$(GameDir)\BepInEx\core</BepInExCoreDir>
+
+    <!-- 插件运行时依赖从 game 目录引用，不打进包（BepInEx 会提供） -->
+    <Private>false</Private>
+  </PropertyGroup>
+
+  <!-- 打开 Steam 好友联机：-p:ExtraDefines=STEAM_BUILD -->
+  <PropertyGroup Condition="'$(ExtraDefines)' != ''">
+    <DefineConstants>$(DefineConstants);$(ExtraDefines)</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 不用 PackageReference（受限环境下 NuGet 会去读不可访问的 %APPDATA%\NuGet\NuGet.Config）。
+         BepInEx 的 dll 直接从游戏目录引用，见下面的 ItemGroup。 -->
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 0.4.6.34 UI 资源：随 DLL 输出到同级 ui/（CoopUiAssets 在运行时按 DLL 目录加载）。 -->
+    <None Include="$(MSBuildThisFileDirectory)ui\**\*"
+          Link="ui\%(RecursiveDir)%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Diceomancer.Coop.Core\Diceomancer.Coop.Core.csproj" />
+    <!--
+      LiteNetLib 必须**直接**引用：Core 里的 SendGuaranteed<T>/Register<T> 约束是
+      T : INetSerializable，插件侧一用泛型就要求编译期能看到 LiteNetLib（否则 CS0012）。
+      拷贝由 Core 那份（Private=true）负责，这里 Private=false 免得重复。
+    -->
+    <Reference Include="LiteNetLib">
+      <HintPath>$(MSBuildThisFileDirectory)..\..\lib\LiteNetLib.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- 游戏自身与 Unity 程序集：只做编译期引用 -->
+  <ItemGroup Condition="Exists('$(GameDir)\Diceomancer_Data\Managed\Assembly-CSharp.dll')">
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
+    <!-- UI 与文字：面板/图鉴全靠这些（少一个就是一片 CS0246） -->
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\UnityEngine.UI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UIModule">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\UnityEngine.UIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\UnityEngine.TextRenderingModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\UnityEngine.InputLegacyModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.TextMeshPro">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\Unity.TextMeshPro.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.ImageConversionModule">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\UnityEngine.ImageConversionModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
+    <!--
+      游戏自带 Steamworks.NET（已确认存在：com.rlabrecque.steamworks.net.dll，396 KB）。
+      所以 Steam 好友联机走 STEAM.md 的【路线 C】：直接引用游戏已经在用的那一份，
+      和游戏共享同一个 Steam 初始化状态 —— **不需要 Facepunch，也不需要 P/Invoke 算 vtable**。
+    -->
+    <Reference Include="com.rlabrecque.steamworks.net">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\com.rlabrecque.steamworks.net.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(BepInExCoreDir)')">
+    <Reference Include="BepInEx">
+      <HintPath>$(BepInExCoreDir)\BepInEx.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(BepInExCoreDir)\0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="CheckPrereqs" BeforeTargets="BeforeBuild">
+    <Warning Condition="!Exists('$(BepInExCoreDir)\BepInEx.dll')"
+             Text="找不到 BepInEx：$(BepInExCoreDir)。请先把 BepInEx 5.x (x64) 解包到游戏根目录并启动一次游戏。" />
+    <Warning Condition="!Exists('$(GameDir)\Diceomancer_Data\Managed\Assembly-CSharp.dll')"
+             Text="找不到 Assembly-CSharp.dll：GameDir=$(GameDir)。请用 -p:GameDir=... 或环境变量 DICEOMANCER_DIR 指定游戏目录。" />
+  </Target>
+
+</Project>

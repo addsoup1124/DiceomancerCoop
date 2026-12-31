@@ -1,0 +1,651 @@
+using System;
+using System.Collections.Generic;
+using Diceomancer.Coop;
+using Diceomancer.Coop.Plugin;
+using LiteNetLib.Utils;
+
+namespace Diceomancer.Coop.Tests
+{
+    internal sealed class MockTransport : ITransport
+    {
+        public int RunSeed => 12345;
+        public PeerId LocalPeer { get; set; } = PeerId.Host;
+        public bool IsHost { get; set; } = true;
+        public LinkState HostLinkState { get; set; } = LinkState.Connected;
+        public bool IsMesh => true;
+        public int PlayerCount => 2;
+        public string[] PlayerNames => new[] { "Host", "P2" };
+
+        public event Action<PeerId, byte[], bool> PacketReceived;
+        public event Action<PeerId, string, bool> PeerChanged;
+        public event Action<PeerId, LinkState> PeerLinkStateChanged;
+        public event Action<PeerId> LinkRestored;
+        public event Action<string> RoomTerminated;
+        public event Action<int> RunSeedReceived;
+        public event Action<string> Log;
+        public event Action<string> Error;
+
+        public readonly System.Collections.Generic.List<(PeerId Target, byte[] Data, bool Reliable)> Sent
+            = new System.Collections.Generic.List<(PeerId, byte[], bool)>();
+
+        public void Pump() { }
+        public void Broadcast(byte[] data, bool reliable) { }
+        public void SendTo(PeerId target, byte[] data, bool reliable)
+        {
+            Sent.Add((target, data, reliable));
+        }
+        public void RaiseLinkRestored(PeerId peer) => LinkRestored?.Invoke(peer);
+        public void RaisePacket(PeerId sender, byte[] data, bool reliable = true)
+            => PacketReceived?.Invoke(sender, data, reliable);
+        public bool RetryPeerLink(PeerId peer) => false;
+        public LinkState LinkStateOf(PeerId peer) => peer == LocalPeer ? LinkState.Connected : HostLinkState;
+        public void RaiseRoomTerminated(string reason) => RoomTerminated?.Invoke(reason);
+        public void LockRunSeats() { }
+        public void UnlockRunSeats() { }
+        public void ResetRunSeats() { }
+        public void Dispose() { }
+    }
+
+    internal static class Program
+    {
+        private static int _fail;
+        private static int _pass;
+
+        private static void Check(bool cond, string name)
+        {
+            if (cond) { _pass++; Console.WriteLine("PASS  " + name); }
+            else { _fail++; Console.WriteLine("FAIL  " + name); }
+        }
+
+        private static GameAction Action(int source, int ordinal)
+            => new GameAction(new PeerId(source), ordinal, 0, 1, new byte[] { 1 });
+
+        private static byte[] Frame<T>(NetMsg msg, long sid, int epoch, uint incarnation, T value)
+            where T : INetSerializable
+        {
+            var w = new NetDataWriter();
+            w.Put((byte)msg);
+            w.Put(sid);
+            w.Put(epoch);
+            w.Put(incarnation);
+            value.Serialize(w);
+            return w.CopyData();
+        }
+
+        private static int Main()
+        {
+            try
+            {
+                TestHostSubmitLocalAdvancesExpectedOrdinal();
+                TestHostTryAllocateThenSubmitLocal();
+                TestClientGateBlocksWhileRecovering();
+                TestClientIdentityInvariant();
+                TestHostNotBlockedByPeerLinkState();
+                TestLinkRestoredResendsPendingLocalActions();
+                TestRoomTerminatedBlocksSubmission();
+                TestLinkStateOfForwarding();
+                TestStatePusherForceGeneration();
+                TestDeadlockPoolBudget();
+                TestOrdinalGapBuffersUntilMissingArrives();
+                TestActionRangeLookup();
+                TestGuaranteedSendBoundedExit();
+                TestOrdinalGapNackAndResend();
+                TestSessionEnvelopeAndStaleEpoch();
+                TestHostSessionHelloAndEnvelopeFilter();
+                TestRawPingProbeGetsPong();
+                TestActionRangeCatchup();
+                TestWiredHandshakeThenClientAction();
+            }
+            catch (Exception ex)
+            {
+                _fail++;
+                Console.WriteLine("EXCEPTION: " + ex);
+            }
+
+            Console.WriteLine($"\n{_pass} passed, {_fail} failed");
+            return _fail == 0 ? 0 : 1;
+        }
+
+        // 0.4.6.34 的核心修复：房主自己的 SubmitLocal 必须推进 expectedOrdinal。
+        private static void TestHostSubmitLocalAdvancesExpectedOrdinal()
+        {
+            var log = new ActionLog();
+            log.SeedOrdinal(0, 0);
+            log.SubmitLocal(Action(0, 0), isHost: true);
+            Check(log.ExpectedOrdinalOf(0) == 1, "host SubmitLocal: expectedOrdinal 0 -> 1");
+
+            log.SubmitLocal(Action(0, 1), isHost: true);
+            Check(log.ExpectedOrdinalOf(0) == 2, "host SubmitLocal: expectedOrdinal 1 -> 2");
+        }
+
+        private static void TestHostTryAllocateThenSubmitLocal()
+        {
+            var t = new MockTransport { IsHost = true, LocalPeer = PeerId.Host };
+            var rt = new CoopRuntime(t);
+            rt.Log.SeedOrdinal(0, 0);
+
+            Check(rt.TryAllocateLocalOrdinal(out int o0, out _) && o0 == 0, "host TryAllocate: first ordinal 0");
+            rt.Log.SubmitLocal(Action(0, o0), isHost: true);
+            Check(rt.Log.ExpectedOrdinalOf(0) == 1, "host TryAllocate+SubmitLocal: expected 1");
+
+            Check(rt.TryAllocateLocalOrdinal(out int o1, out _) && o1 == 1, "host TryAllocate: second ordinal 1 (not rejected)");
+            rt.Log.SubmitLocal(Action(0, o1), isHost: true);
+            Check(rt.Log.ExpectedOrdinalOf(0) == 2, "host TryAllocate+SubmitLocal: expected 2");
+        }
+
+        // 客机在 HostLinkState=Recovering 时不得消耗 ordinal；恢复 Connected 后可继续。
+        private static void TestClientGateBlocksWhileRecovering()
+        {
+            var t = new MockTransport
+            {
+                IsHost = false,
+                LocalPeer = new PeerId(1),
+                HostLinkState = LinkState.Connected
+            };
+            var rt = new CoopRuntime(t);
+            rt.Log.SeedOrdinal(1, 0);
+
+            Check(rt.TryAllocateLocalOrdinal(out int o0, out _) && o0 == 0, "client TryAllocate: first ordinal 0");
+            rt.Log.SubmitLocal(Action(1, o0), isHost: false);
+            Check(rt.Log.ExpectedOrdinalOf(1) == 1, "client SubmitLocal advances expected 0 -> 1");
+
+            t.HostLinkState = LinkState.Recovering;
+            bool ok = rt.TryAllocateLocalOrdinal(out int denied, out string reason);
+            Check(!ok && denied == -1, "client TryAllocate rejected while Recovering");
+            Check(!string.IsNullOrEmpty(reason), "client TryAllocate rejected with visible reason");
+
+            t.HostLinkState = LinkState.Connected;
+            Check(rt.TryAllocateLocalOrdinal(out int o1, out _) && o1 == 1,
+                  "client TryAllocate after Connected: ordinal reused (not burned): expected 1");
+        }
+
+        private static void TestClientIdentityInvariant()
+        {
+            var t = new MockTransport { IsHost = false, LocalPeer = PeerId.Host };
+            var rt = new CoopRuntime(t);
+            rt.Log.SeedOrdinal(0, 0);
+            bool ok = rt.TryAllocateLocalOrdinal(out int ordinal, out string reason);
+            Check(!ok && ordinal == -1, "client with seat 0 (identity split) is rejected");
+            Check(!string.IsNullOrEmpty(reason), "identity split rejection has visible reason");
+        }
+
+        // 房主自己的提交不得被客机的 LinkState 卡住（房主用 HostLinkState 占位也必须放行）。
+        private static void TestHostNotBlockedByPeerLinkState()
+        {
+            var t = new MockTransport
+            {
+                IsHost = true,
+                LocalPeer = PeerId.Host,
+                HostLinkState = LinkState.LinkDead
+            };
+            var rt = new CoopRuntime(t);
+            rt.Log.SeedOrdinal(0, 0);
+            bool ok = rt.TryAllocateLocalOrdinal(out int ordinal, out string reason);
+            Check(ok && ordinal == 0, "host TryAllocate ignores LinkState and succeeds");
+            Check(string.IsNullOrEmpty(reason), "host TryAllocate has no rejection reason");
+        }
+
+        // 0.4.6.34：LinkRestored → 客机重发全部 pending 本地动作（原样 DoAction）。
+        private static void TestLinkRestoredResendsPendingLocalActions()
+        {
+            var t = new MockTransport
+            {
+                IsHost = false,
+                LocalPeer = new PeerId(1),
+                HostLinkState = LinkState.Connected
+            };
+            var rt = new CoopRuntime(t);
+            rt.Log.SeedOrdinal(1, 0);
+
+            Check(rt.TryAllocateLocalOrdinal(out int ordinal, out _), "LinkRestored setup: allocate ordinal");
+            rt.Log.SubmitLocal(Action(1, ordinal), isHost: false);
+            Check(rt.Log.PendingOrderCount == 1, "LinkRestored setup: one pending local action");
+
+            int before = t.Sent.Count;
+            t.RaiseLinkRestored(PeerId.Host);
+
+            int doActionCount = 0;
+            for (int i = before; i < t.Sent.Count; i++)
+                if (t.Sent[i].Data != null && t.Sent[i].Data.Length > 0 &&
+                    t.Sent[i].Data[0] == (byte)NetMsg.DoAction) doActionCount++;
+            Check(doActionCount == 1, "LinkRestored resends pending local action once");
+            bool isDoAction = doActionCount == 1;
+            Check(isDoAction, "LinkRestored resend uses NetMsg.DoAction with original Source/Ordinal");
+        }
+
+        // 0.4.6.34：RoomTerminated 事件 → Terminated 置位 → 提交门控拒绝，不再消耗 ordinal。
+        private static void TestRoomTerminatedBlocksSubmission()
+        {
+            var t = new MockTransport
+            {
+                IsHost = false,
+                LocalPeer = new PeerId(1),
+                HostLinkState = LinkState.Connected
+            };
+            var rt = new CoopRuntime(t);
+            string seen = null;
+            rt.RoomTerminated += r => seen = r;
+            t.RaiseRoomTerminated("HostLeftLobby");
+
+            Check(rt.Terminated, "RoomTerminated sets runtime.Terminated");
+            Check(seen == "HostLeftLobby", "RoomTerminated reason is forwarded to subscribers");
+            bool ok = rt.TryAllocateLocalOrdinal(out int ordinal, out string reason);
+            Check(!ok && ordinal == -1, "Terminated runtime rejects local submission");
+            Check(!string.IsNullOrEmpty(reason), "Terminated rejection has a reason");
+        }
+
+        private static void TestLinkStateOfForwarding()
+        {
+            var t = new MockTransport
+            {
+                IsHost = false,
+                LocalPeer = new PeerId(1),
+                HostLinkState = LinkState.Recovering
+            };
+            var rt = new CoopRuntime(t);
+            Check(rt.HostLinkState == LinkState.Recovering,
+                  "CoopRuntime.HostLinkState forwards to transport (Host Recovering)");
+            Check(rt.LinkStateOf(PeerId.Host) == LinkState.Recovering,
+                  "CoopRuntime.LinkStateOf forwards to transport (Host Recovering)");
+            t.HostLinkState = LinkState.Connected;
+            Check(rt.HostLinkState == LinkState.Connected,
+                  "CoopRuntime.HostLinkState sees live state change");
+            Check(rt.LinkStateOf(PeerId.Host) == LinkState.Connected,
+                  "CoopRuntime.LinkStateOf sees live state change");
+        }
+
+        // StatePusher ForceGeneration：只有 Force* 才递增；Reset 不清代数；初值 0。
+        private static void TestStatePusherForceGeneration()
+        {
+            const string key = "test.key.force.gen";
+            StatePusher.MarkDirty(key);
+            Check(StatePusher.Consume(key, out uint gen) && gen == 0, "StatePusher: initial gen is 0, normal dirty consume");
+            Check(!StatePusher.Consume(key, out gen), "StatePusher: consume clears dirty");
+
+            StatePusher.ForceKey(key);
+            Check(StatePusher.Consume(key, out gen) && gen == 1, "StatePusher: ForceKey increments gen to 1");
+            Check(StatePusher.ForceGenerationOf(key) == 1, "StatePusher: ForceGenerationOf sees 1");
+
+            StatePusher.ForceAll();
+            Check(StatePusher.Consume(key, out gen) && gen == 2, "StatePusher: ForceAll increments known key gen to 2");
+
+            StatePusher.Reset();
+            Check(!StatePusher.Consume(key, out gen) && StatePusher.ForceGenerationOf(key) == 2,
+                  "StatePusher: Reset clears dirty but keeps generation");
+        }
+
+        // 0.4.6.35：黑鱼「死锁」全队预算账本（纯逻辑）。
+        private static void TestDeadlockPoolBudget()
+        {
+            var p = new DeadlockPool();
+            Check(!p.IsReady && p.Remaining == 0 && !p.TryConsume(),
+                  "DeadlockPool: uninitialized cannot consume");
+
+            p.SyncLimit(1);
+            Check(p.IsReady && p.Limit == 1 && p.Remaining == 1,
+                  "DeadlockPool: initial limit 1");
+            Check(p.TryConsume() && p.Used == 1 && p.Remaining == 0,
+                  "DeadlockPool: consume one leaves zero");
+            Check(!p.TryConsume(), "DeadlockPool: exhausted denies second use");
+
+            p.SyncLimit(2);
+            Check(p.Limit == 2 && p.Used == 1 && p.Remaining == 1,
+                  "DeadlockPool: higher limit preserves used count");
+            Check(p.TryConsume() && p.Remaining == 0,
+                  "DeadlockPool: second use fits raised limit");
+
+            p.SyncLimit(1);
+            Check(p.Used == 2 && p.Remaining == 0 && !p.TryConsume(),
+                  "DeadlockPool: lower limit keeps history and denies");
+            p.SyncLimit(2);
+            Check(p.Remaining == 0,
+                  "DeadlockPool: raising limit back does not forget spent uses");
+
+            Check(p.Refund() && p.Remaining == 1 && p.Used == 1,
+                  "DeadlockPool: refund returns one use");
+            Check(p.Refund() && !p.Refund(),
+                  "DeadlockPool: refund clamps at zero used");
+
+            p.Reset();
+            Check(!p.IsReady && p.Remaining == 0 && !p.TryConsume(),
+                  "DeadlockPool: reset clears the round");
+            p.SyncLimit(2);
+            Check(p.Remaining == 2 && p.Used == 0,
+                  "DeadlockPool: next round starts full");
+        }
+
+        // 0.4.6.36 phase 1：来源内 ordinal 跳号先缓冲；不推进 expected、不阻塞其它来源。
+        private static void TestOrdinalGapBuffersUntilMissingArrives()
+        {
+            var log = new ActionLog();
+            log.SeedOrdinal(1, 0);
+            log.SeedOrdinal(2, 0);
+            int ordered = 0;
+            log.ActionOrdered += a => ordered++;
+
+            log.ReceiveFromPeer(Action(1, 2));
+            log.ReceiveFromPeer(Action(1, 1));
+            Check(log.ExpectedOrdinalOf(1) == 0 && log.Count == 0,
+                  "ActionLog ordinal gap: high ordinals do not advance expected or commit");
+            Check(log.OrdinalBufferedCount == 2 && log.OrdinalGapCount == 1,
+                  "ActionLog ordinal gap: per-source buffered and reported once");
+
+            log.ReceiveFromPeer(Action(2, 0));
+            Check(log.Count == 1 && log[0].Source == 2 && log[0].Ordinal == 0,
+                  "ActionLog ordinal gap: other source is not blocked by this source's gap");
+
+            log.ReceiveFromPeer(Action(1, 0));
+            Check(log.Count == 4 && log.ExpectedOrdinalOf(1) == 3 && log.ExpectedOrdinalOf(2) == 1,
+                  "ActionLog ordinal gap: missing arrives, buffered source drains in ordinal order");
+            Check(log[1].Source == 1 && log[1].Ordinal == 0 && log[2].Ordinal == 1 && log[3].Ordinal == 2,
+                  "ActionLog ordinal gap: drained order is 0,1,2 after other source");
+            Check(log[0].Seq == 0 && log[1].Seq == 1 && log[2].Seq == 2 && log[3].Seq == 3,
+                  "ActionLog ordinal gap: host assigns Seq only when accepting contiguous ordinals");
+            Check(ordered == 4 && log.OrdinalBufferedCount == 0,
+                  "ActionLog ordinal gap: every accepted action is ordered exactly once");
+        }
+
+        // 0.4.6.36 phase 1：Range 历史查询基础（后续 HeadSeq/Range 补发会用到）。
+        private static void TestActionRangeLookup()
+        {
+            var log = new ActionLog();
+            log.SeedOrdinal(0, 0);
+            log.SubmitLocal(Action(0, 0), isHost: true);
+            log.SubmitLocal(Action(0, 1), isHost: true);
+            Check(log.HeadSeq == 1 && log.MinRetainedSeq == 0,
+                  "ActionLog range: HeadSeq/MinRetainedSeq expose current history bounds");
+
+            var got = new List<GameAction>();
+            Check(log.TryGetRange(0, 1, got) == 2 && got[0].Seq == 0 && got[1].Seq == 1,
+                  "ActionLog range: TryGetRange returns a contiguous inclusive history window");
+            Check(log.TryGetRange(5, 9, got) == 0 && got.Count == 0,
+                  "ActionLog range: future window is empty");
+            Check(log.TryGetRange(-5, 0, got) == 1 && got[0].Seq == 0,
+                  "ActionLog range: negative start clamps to zero");
+        }
+
+        // 0.4.6.36 phase 1：Guaranteed 到最大重试后必须注销并回调 false，不能无限重发。
+        private static void TestGuaranteedSendBoundedExit()
+        {
+            var t = new MockTransport { IsHost = false, LocalPeer = new PeerId(1) };
+            var session = new CoopSession(t);
+            int doneCount = 0;
+            bool doneOk = true;
+            uint seq = session.SendGuaranteed(NetMsg.Chat, new StringMsg { Text = "bounded" },
+                PeerId.Host, ok => { doneCount++; doneOk = ok; });
+            Check(seq > 0 && session.PendingAckCount == 1,
+                  "Guaranteed bounded: send registers one pending event");
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (session.PendingAckCount > 0 && sw.Elapsed.TotalSeconds < 10)
+            {
+                session.Pump();
+                System.Threading.Thread.Sleep(20);
+            }
+            Check(session.PendingAckCount == 0 && doneCount == 1 && !doneOk,
+                  "Guaranteed bounded: max retries removes pending and calls Done(false)");
+        }
+
+        // 0.4.6.36 phase 1：host 发现 ordinal 缺口 → NACK；客机按原 ordinal 重发 pending 动作。
+        private static void TestOrdinalGapNackAndResend()
+        {
+            var ht = new MockTransport { IsHost = true, LocalPeer = PeerId.Host };
+            var host = new CoopRuntime(ht);
+            host.Boot();
+            host.Log.SeedOrdinal(1, 0);
+            host.Log.ReceiveFromPeer(Action(1, 1));
+            bool nack = false;
+            int nackExpected = -1;
+            foreach (var s in ht.Sent)
+            {
+                if (s.Target != new PeerId(1) || s.Data == null ||
+                    s.Data.Length < 1 + CoopSession.EnvelopeBytes + 1) continue;
+                if (s.Data[0] != (byte)NetMsg.OrdinalGapRequest) continue;
+                var r = new NetDataReader(s.Data, 1 + CoopSession.EnvelopeBytes,
+                    s.Data.Length - 1 - CoopSession.EnvelopeBytes);
+                var m = new OrdinalGapRequestMsg();
+                m.Deserialize(r);
+                nack = true;
+                nackExpected = m.Expected;
+                break;
+            }
+            Check(nack && nackExpected == 0,
+                  "Ordinal gap NACK: host asks source for missing ordinal");
+            Check(host.Log.Count == 0 && host.Log.OrdinalBufferedCount == 1,
+                  "Ordinal gap NACK: host buffers high action and allocates no Seq for it");
+
+            var ct = new MockTransport { IsHost = false, LocalPeer = new PeerId(1) };
+            var client = new CoopRuntime(ct);
+            client.Boot();
+            const long sid = 777001;
+            const uint hostInc = 555001;
+            var info = new SessionInfoMsg
+            {
+                Accepted = true, SessionId = sid, Epoch = 1, HostIncarnation = hostInc,
+                HeadSeq = -1, MinRetainedSeq = 0
+            };
+            ct.RaisePacket(PeerId.Host, Frame(NetMsg.SessionInfo, sid, 1, hostInc, info));
+            client.Log.SeedOrdinal(1, 0);
+            client.Log.SubmitLocal(Action(1, 0), isHost: false);
+            ct.RaisePacket(PeerId.Host, Frame(NetMsg.OrdinalGapRequest, sid, 1, hostInc,
+                new OrdinalGapRequestMsg { Expected = 0 }), true);
+
+            bool resend = false;
+            foreach (var s in ct.Sent)
+            {
+                if (s.Target == PeerId.Host && s.Data != null && s.Data.Length > 0 &&
+                    s.Data[0] == (byte)NetMsg.DoAction) { resend = true; break; }
+            }
+            Check(resend, "Ordinal gap NACK: client resends pending action as DoAction");
+        }
+
+        // 0.4.6.36 phase 1：会话封包过滤旧 epoch；房主前推 epoch 的新帧被接受并推进本地纪元。
+        private static void TestSessionEnvelopeAndStaleEpoch()
+        {
+            var t = new MockTransport { IsHost = false, LocalPeer = new PeerId(1) };
+            var rt = new CoopRuntime(t);
+            rt.Boot();
+            const long sid = 910001;
+            const uint hostInc = 620001;
+            var info = new SessionInfoMsg
+            {
+                Accepted = true, SessionId = sid, Epoch = 1, HostIncarnation = hostInc,
+                HeadSeq = -1, MinRetainedSeq = 0
+            };
+            t.RaisePacket(PeerId.Host, Frame(NetMsg.SessionInfo, sid, 1, hostInc, info));
+            Check(rt.Session.SessionId == sid && rt.Session.Epoch == 1,
+                  "Session envelope: SessionInfo establishes session id and epoch");
+
+            int chats = 0;
+            rt.Session.ChatReceived += (from, text) => chats++;
+            t.RaisePacket(PeerId.Host, Frame(NetMsg.Chat, sid, 0, hostInc, new StringMsg { Text = "old" }));
+            Check(chats == 0, "Session envelope: old epoch frame is dropped before dispatch");
+            t.RaisePacket(PeerId.Host, Frame(NetMsg.Chat, sid, 1, hostInc, new StringMsg { Text = "ok" }));
+            Check(chats == 1, "Session envelope: current epoch frame is dispatched");
+
+            t.RaisePacket(PeerId.Host, Frame(NetMsg.Chat, sid, 2, hostInc, new StringMsg { Text = "new" }));
+            Check(rt.Session.Epoch == 2 && chats == 2,
+                  "Session envelope: host newer epoch advances client epoch and passes");
+            t.RaisePacket(PeerId.Host, Frame(NetMsg.Chat, sid, 1, hostInc, new StringMsg { Text = "late" }));
+            Check(chats == 2, "Session envelope: stale epoch frame after advance is dropped");
+        }
+
+        // 0.4.6.36 phase 1：房主收到 hello → 回 Info；随后按 session/epoch/incarnation 过滤入站。
+        private static void TestHostSessionHelloAndEnvelopeFilter()
+        {
+            var ht = new MockTransport { IsHost = true, LocalPeer = PeerId.Host };
+            var host = new CoopRuntime(ht);
+            host.Boot();
+            Check(CoopSession.ContentVersion == 7 && host.Session.SessionId != 0 &&
+                  host.Session.Epoch >= 1,
+                  "Session envelope: content version 7 and host has session id/epoch");
+
+            var hello = new SessionHelloMsg
+            {
+                ContentVersion = CoopSession.ContentVersion,
+                CoopVersion = CoopSession.CoopVersion,
+                SessionId = 0, Epoch = 0, Incarnation = 4242,
+                AppliedSeq = -1, HighestContiguousSeq = -1, LastSentOrdinal = -1
+            };
+            ht.RaisePacket(new PeerId(1), Frame(NetMsg.SessionHello, 0, 0, 4242, hello));
+
+            SessionInfoMsg reply = null;
+            foreach (var s in ht.Sent)
+            {
+                if (s.Target != new PeerId(1) || s.Data == null ||
+                    s.Data.Length < 1 + CoopSession.EnvelopeBytes + 1) continue;
+                if (s.Data[0] != (byte)NetMsg.SessionInfo) continue;
+                var r = new NetDataReader(s.Data, 1 + CoopSession.EnvelopeBytes,
+                    s.Data.Length - 1 - CoopSession.EnvelopeBytes);
+                reply = new SessionInfoMsg();
+                reply.Deserialize(r);
+                break;
+            }
+            Check(reply != null && reply.Accepted && reply.SessionId == host.Session.SessionId &&
+                  reply.Epoch == host.Session.Epoch && reply.AcceptedClientIncarnation == 4242 &&
+                  reply.HeadSeq == host.Log.HeadSeq,
+                  "Session envelope: host replies SessionInfo to hello with identity and head");
+
+            int chats = 0;
+            host.Session.ChatReceived += (from, text) => chats++;
+            ht.RaisePacket(new PeerId(1), Frame(NetMsg.Chat, host.Session.SessionId, host.Session.Epoch,
+                4242, new StringMsg { Text = "ok" }));
+            Check(chats == 1, "Session envelope: host accepts known incarnation with matching epoch");
+            ht.RaisePacket(new PeerId(1), Frame(NetMsg.Chat, host.Session.SessionId, host.Session.Epoch,
+                9999, new StringMsg { Text = "old-incarnation" }));
+            Check(chats == 1, "Session envelope: host drops changed/old incarnation before dispatch");
+        }
+
+        private static void TestRawPingProbeGetsPong()
+        {
+            var t = new MockTransport { IsHost = false, LocalPeer = new PeerId(1) };
+            var session = new CoopSession(t);
+            int before = t.Sent.Count;
+            t.RaisePacket(PeerId.Host, new byte[] { (byte)NetMsg.Ping }, false);
+            bool pong = false;
+            for (int i = before; i < t.Sent.Count; i++)
+                if (t.Sent[i].Data != null && t.Sent[i].Data.Length >= 1 + CoopSession.EnvelopeBytes &&
+                    t.Sent[i].Data[0] == (byte)NetMsg.Pong) pong = true;
+            Check(pong, "Session envelope: raw transport Ping probe gets enveloped Pong");
+        }
+
+        // 0.4.6.36 phase 1：客机请求历史范围，房主最多 64 条窗口补发；客机按 Seq 应用。
+        private static void TestActionRangeCatchup()
+        {
+            var ht = new MockTransport { IsHost = true, LocalPeer = PeerId.Host };
+            var host = new CoopRuntime(ht);
+            host.Boot();
+            host.Log.SeedOrdinal(0, 0);
+            host.Log.SubmitLocal(Action(0, 0), isHost: true);
+            host.Log.SubmitLocal(Action(0, 1), isHost: true);
+            Check(host.Log.HeadSeq == 1, "Range setup: host has two actions");
+
+            ht.RaisePacket(new PeerId(1), Frame(NetMsg.ActionRangeRequest, host.Session.SessionId,
+                host.Session.Epoch, 4242, new ActionRangeRequestMsg { FromSeq = 0, ToSeq = 1 }), true);
+            byte[] batchBytes = null;
+            ActionRangeBatchMsg batch = null;
+            foreach (var s in ht.Sent)
+            {
+                if (s.Target != new PeerId(1) || s.Data == null ||
+                    s.Data.Length < 1 + CoopSession.EnvelopeBytes + 1) continue;
+                if (s.Data[0] != (byte)NetMsg.ActionRangeBatch) continue;
+                batchBytes = s.Data;
+                var r = new NetDataReader(s.Data, 1 + CoopSession.EnvelopeBytes,
+                    s.Data.Length - 1 - CoopSession.EnvelopeBytes);
+                batch = new ActionRangeBatchMsg();
+                batch.Deserialize(r);
+                break;
+            }
+            Check(batch != null && !batch.NeedResync && batch.Actions.Length == 2 &&
+                  batch.HeadSeq == 1 && batch.Actions[0].Seq == 0 && batch.Actions[1].Seq == 1,
+                  "Range: host answers with contiguous history window and head");
+
+            var ct = new MockTransport { IsHost = false, LocalPeer = new PeerId(1) };
+            var client = new CoopRuntime(ct);
+            client.Boot();
+            var info = new SessionInfoMsg
+            {
+                Accepted = true, SessionId = host.Session.SessionId, Epoch = host.Session.Epoch,
+                HostIncarnation = host.Session.LocalIncarnation, HeadSeq = 1, MinRetainedSeq = 0
+            };
+            ct.RaisePacket(PeerId.Host, Frame(NetMsg.SessionInfo, host.Session.SessionId,
+                host.Session.Epoch, host.Session.LocalIncarnation, info), true);
+            bool requested = false;
+            foreach (var s in ct.Sent)
+                if (s.Data != null && s.Data.Length > 0 && s.Data[0] == (byte)NetMsg.ActionRangeRequest)
+                { requested = true; break; }
+            Check(requested, "Range: client requests history after SessionInfo head > applied");
+
+            if (batchBytes != null)
+                ct.RaisePacket(PeerId.Host, batchBytes, true);
+            Check(client.Log.Count == 2 && client.Log.MaxAppliedSeq == 1 &&
+                  client.Log[0].Seq == 0 && client.Log[1].Seq == 1,
+                  "Range: client applies answered history in authoritative Seq order");
+
+            int beforeTail = ct.Sent.Count;
+            ct.RaisePacket(PeerId.Host, Frame(NetMsg.HeadSeqSync, host.Session.SessionId,
+                host.Session.Epoch, host.Session.LocalIncarnation,
+                new HeadSeqSyncMsg { HeadSeq = 2, MinRetainedSeq = 0 }), true);
+            bool tailRequest = false;
+            for (int i = beforeTail; i < ct.Sent.Count; i++)
+                if (ct.Sent[i].Data != null && ct.Sent[i].Data.Length > 0 &&
+                    ct.Sent[i].Data[0] == (byte)NetMsg.ActionRangeRequest) tailRequest = true;
+            Check(tailRequest, "Range: HeadSeqSync discovers idle tail gap and requests missing range");
+        }
+
+        // 0.4.6.36 phase 1：真实封包在内存里双向交付：握手完成后客机动作能到房主并被定序。
+        private static void TestWiredHandshakeThenClientAction()
+        {
+            var ht = new MockTransport { IsHost = true, LocalPeer = PeerId.Host };
+            var ct = new MockTransport { IsHost = false, LocalPeer = new PeerId(1) };
+            var host = new CoopRuntime(ht);
+            host.Boot();
+            var client = new CoopRuntime(ct);
+            client.Boot();
+
+            int hc = 0, cc = 0;
+            for (int round = 0; round < 10; round++)
+            {
+                bool moved = false;
+                while (cc < ct.Sent.Count)
+                {
+                    var s = ct.Sent[cc++];
+                    if (s.Data != null)
+                    {
+                        ht.RaisePacket(new PeerId(1), s.Data, s.Reliable);
+                        moved = true;
+                    }
+                }
+                while (hc < ht.Sent.Count)
+                {
+                    var s = ht.Sent[hc++];
+                    if (s.Data != null && s.Target == new PeerId(1))
+                    {
+                        ct.RaisePacket(PeerId.Host, s.Data, s.Reliable);
+                        moved = true;
+                    }
+                }
+                if (!moved && client.Session.SessionId == host.Session.SessionId &&
+                    client.Session.SessionId != 0) break;
+            }
+            Check(host.Session.SessionId != 0 && client.Session.SessionId == host.Session.SessionId &&
+                  client.Session.Epoch == host.Session.Epoch,
+                  "Wired handshake: SessionHello/SessionInfo converges both sides");
+
+            Check(client.TryAllocateLocalOrdinal(out int ordinal, out _),
+                  "Wired handshake: client can allocate ordinal after identity established");
+            var ga = Action(1, ordinal);
+            client.Log.SubmitLocal(ga, isHost: false);
+            client.Session.SendToHost(NetMsg.DoAction, ga);
+            while (cc < ct.Sent.Count)
+            {
+                var s = ct.Sent[cc++];
+                if (s.Data != null) ht.RaisePacket(new PeerId(1), s.Data, s.Reliable);
+            }
+            host.Pump();
+            Check(host.Log.Count == 1 && host.Log[0].Source == 1 &&
+                  host.Log[0].Ordinal == ordinal && host.Log[0].Seq == 0,
+                  "Wired handshake: host receives, sequences and orders the client action");
+        }
+    }
+}

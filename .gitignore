@@ -1,0 +1,27 @@
+# Build outputs
+**/bin/
+**/obj/
+**/.vs/
+*.user
+*.suo
+
+# Local / private / runtime artifacts (never commit in this repo)
+build/
+dist/
+backups/
+incoming/
+screenshots/
+shots*/
+*.log
+*.tmp
+*.zip
+*.bundle
+*.pdb
+*.save
+*.cfg
+Diceomancer_Data/
+MonoBleedingEdge/
+BepInEx/
+
+# NOTE: DLLs are not globally ignored here; only lib/LiteNetLib.dll (third-party MIT, offline build)
+# is intended to be committed. Game DLLs/plugins must never be added.

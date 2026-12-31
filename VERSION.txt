@@ -1,0 +1,55 @@
+DiceomancerCoop 0.4.6.36-full (autopilot / coop fixes, through round 31)
+PluginVersion: 0.4.6.36
+CoopSession.ContentVersion: 7
+Built: 2026-12-31 Asia/Shanghai
+
+DiceomancerCoop.dll   ed63be930ea440a3b156455ec7a18efdee25c62ffe568417a0ec8b47bca07b4e
+Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
+LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
+BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
+
+Verification: compile OK (0 errors); 79/79 tests pass.
+- r21 (D983C566): dual-instance LAN run; shop purchases verified on both sides after removing the test-only 8-gold reserve.
+- r23 (A843F6F0): dual-instance LAN run; loot clicker passed 33 cumulative loot actions with 0 give-ups and 3 relic pickups
+  (old lifetime counter abandoned every new panel after 30 total actions); pre-battle HP-set buffering/replay observed working.
+- r26/r27 (6AE0A76D): downed deck-view/Book UI hook installed on both ends; it was never triggered in a run (no manual deck
+  click while SelfDown), so its busy-queue branch is still unverified. Pre-battle HP-set buffering/replay observed working
+  on live runs (r23/r26/r27); the pure damage-delta buffering path was still not observed.
+- r28 (2BC37EA7): enemy HP set/delta switched to ordered actions. Still had a numeric mismatch @#54 (5/40 vs 6/40):
+  one hit changed two sections, sender already had both applied while receiver applied the first single delta and sampled.
+- r28/r29/r30 (ordered-HP attempt): routed EnemyHpSet/EnemyHpDelta through ordered actions and added EnemyHpDeltaBatch
+  (Kind 42). The atomic multi-section batch works, but ordering HP messages while gameplay damage resolution stays
+  local-first did NOT root-fix mismatches and introduced a semantic divergence in r30 @#76-#78 (client's damage already
+  applied locally; an interleaved host HP set then gave A 0 vs B 4 on that section; ordered self-echo was discarded).
+  The ordered-HP dispatch was REVERTED to the Control channel in r31.
+- r31 (plugin ED63BE93 + Core FB98BE83, this build): HP set + EnemyHpDeltaBatch go through Control again (atomic batch kept);
+  Core adds a BeforeCheckpointSample hook that flushes pending pre-battle HP ops before a checkpoint is sampled. Dual-instance
+  run: first 2 battles won, batches applied (B 2), 0 mismatches/branches/errors at last check (23:34:24); run still in
+  progress at handoff. Steam two-machine NOT tested.
+
+Changes since the 12-15 package (plugin 2e6f13e1...):
+- Auto-pilot: real-outcome turn planner (damage/block/heal/recover, Wild overdraw, Injure, Flow/Rainbow/Resonance/Storm,
+  ammo/construct/summon markers), per-target evaluation, dice number-choice outcome model (enemies + own Injure),
+  TheOneDice relic activation precheck, reward/upgrade/remove/relic/shop/rest handling and multi-battle progression.
+- Coop fixes: difficulty-scale package no longer overwrites client current HP with max HP (r17); original GameOver is skipped
+  while a teammate is alive and the downed player resumes after revive (r18/r19); TurnGate DownWatchdog no longer re-pushes the
+  turn (r18); dice-selection native fallback fixes the r18 hang (r19); OneDice utility card is only played when the simulated
+  outcome strictly improves (r19); shop no longer keeps a test reserve of 8 gold and gates cards by deck-average card quality;
+  LootClicker retry counter is per loot panel and after a 30-attempt fuse it retries every 15s instead of giving up forever;
+  EnemySync buffers HP sets AND damage deltas that arrive for the same node before the local battle spawns, then replays them
+  in arrival order before any live operation.
+  Downed-player UI hook (r26): while SelfDown, ShowCards/Book open (and closing back to NoUIShowing from those states) no
+  longer gets silently dropped when the command queue is busy; a SubCommandChangeUI is enqueued instead. Alive players and
+  all gameplay UI changes are untouched.
+  EnemyHpDeltaBatch (Kind 42): all section deltas of one damage event are sent as ONE atomic Control message (not ordered);
+  Core BeforeCheckpointSample hook + EnemySync.FlushPendingHpOpsForSample flush pending pre-battle HP ops before sampling.
+- Known residuals: chapter-transition and "same battle" heartbeat transient checksum mismatches remain (r29 @#179/#331),
+  and local-first damage vs interleaved HP set can still diverge temporarily; a true root fix would require ordering command
+  resolution itself rather than only HP messages. Pure damage-delta pre-battle buffering still not observed; downed UI hook
+  not yet manually verified; some career/boss mechanics (Scarecrow) not simulated; relic choice still "take the first
+  relic"; release notes are not a full-clear claim.
+
+Notes: DICE_COOP_ALLOW_DIRECT=1 enables a test-only Harmony gate on SteamAPI.RestartAppIfNecessary so two direct-launched
+local instances keep their A/B env; production behavior unchanged. Test hooks: DICE_COOP_AUTOSTART=1 (host
+LobbyFlow.RequestStart + open career panel), DICE_COOP_AUTO=force (AutoPilot with a real peer), DICE_COOP_AUTO_TRAVEL_CLIENT=1.
+See docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md §22 for the latest state and remaining work.

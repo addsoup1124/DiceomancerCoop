@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);CS0067;CS1591</NoWarn>
+    <AssemblyName>Diceomancer.Coop.Tests</AssemblyName>
+    <RootNamespace>Diceomancer.Coop.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="LiteNetLib">
+      <HintPath>..\lib\LiteNetLib.dll</HintPath>
+    </Reference>
+    <!-- Compile the Core source directly, except SteamTransport (#if STEAM_BUILD only).
+         This never rebuilds/overwrites the deployable baseline DLLs. -->
+    <Compile Include="..\src\Diceomancer.Coop.Core\*.cs"
+             Exclude="..\src\Diceomancer.Coop.Core\SteamTransport.cs" />
+    <Compile Include="..\src\Diceomancer.Coop.Plugin\StatePusher.cs"
+             Link="StatePusher.cs" />
+  </ItemGroup>
+
+</Project>
