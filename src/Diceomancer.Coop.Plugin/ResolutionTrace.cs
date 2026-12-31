@@ -25,6 +25,10 @@ namespace Diceomancer.Coop.Plugin
         private static FieldInfo _cardField;
         private static int _nextId;
         private static readonly List<Frame> _stack = new List<Frame>();
+        private static int _encounterGen;
+        private static int _lastNode = int.MinValue;
+        private static bool _encounterClosed = true;
+        private static string _encounterLabel = "?";
 
         private sealed class Frame
         {
@@ -35,6 +39,9 @@ namespace Diceomancer.Coop.Plugin
             public int HpOps, ControlSends;
             public bool FeedbackDone;
             public bool FinishExecuteStarted;
+            public bool FinishCreated, FinishRunning, FinishCompleted, FinishCancelled;
+            public bool Countered;
+            public string Encounter = "?";
         }
 
         internal static bool Enabled => _enabled;
@@ -100,6 +107,35 @@ namespace Diceomancer.Coop.Plugin
                     harmony.Patch(addTrigger, prefix: new HarmonyMethod(self.GetMethod(nameof(TriggerAddPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
                     patched++;
                 }
+                // 命令完成的统一同步标记：ExecuteNewCommand 在 await Execute() 之后 → CommandQueue.Remove → CommandFinished
+                var pchT = asm.GetType("Command.PlayerCommandHandler", false);
+                var finishedM = pchT?.GetMethod("CommandFinished", Any, null, Type.EmptyTypes, null);
+                if (finishedM != null)
+                {
+                    harmony.Patch(finishedM, postfix: new HarmonyMethod(self.GetMethod(nameof(CommandFinishedPostfix), BindingFlags.NonPublic | BindingFlags.Static)));
+                    patched++;
+                }
+                // 战斗收尾清队列：只取消仍在队列里、尚未执行的 CommandCardFinish（正在执行的保留）
+                var boClean = pchT?.GetMethod("BattleOverResolveAndCleanAllCommand", Any, null, Type.EmptyTypes, null);
+                if (boClean != null)
+                {
+                    harmony.Patch(boClean, prefix: new HarmonyMethod(self.GetMethod(nameof(BattleOverCleanupPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
+                    patched++;
+                }
+                var goClean = pchT?.GetMethod("GameOverAndCleanAllCommand", Any, null, Type.EmptyTypes, null);
+                if (goClean != null)
+                {
+                    harmony.Patch(goClean, prefix: new HarmonyMethod(self.GetMethod(nameof(GameOverCleanupPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
+                    patched++;
+                }
+                // Win() 入口：记录 Encounter 终止时刻；不在这里取消 Finish（等收尾确认）
+                var bmT = asm.GetType("Combat.BattleWorld.BattleManager", false);
+                var winM = bmT?.GetMethod("Win", Any, null, Type.EmptyTypes, null);
+                if (winM != null)
+                {
+                    harmony.Patch(winM, prefix: new HarmonyMethod(self.GetMethod(nameof(WinPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
+                    patched++;
+                }
                 _enabled = patched > 0;
                 DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断）" : "未找到挂点，未启用"));
             }
@@ -154,6 +190,7 @@ namespace Diceomancer.Coop.Plugin
         private static void ExecutePrefix(object __instance)
         {
             if (!_enabled) return;
+            EnsureEncounter();
             // 清理超过 20 秒仍未关的残帧（反制/被跳过/异常路径的近似处理）
             double now = CoopClock.Seconds;
             for (int i = _stack.Count - 1; i >= 0; i--)
@@ -163,9 +200,10 @@ namespace Diceomancer.Coop.Plugin
             var f = new Frame
             {
                 Id = ++_nextId, Parent = CurrentId, Card = card, CardName = NameOf(card), Start = now
+                , Encounter = _encounterLabel
             };
             _stack.Add(f);
-            Emit("execute_start", f.Id, f.Parent, "card=" + f.CardName);
+            Emit("execute_start", f.Id, f.Parent, "card=" + f.CardName + " enc=" + f.Encounter);
         }
 
         private static void CounteredPrefix(object __instance)
@@ -175,8 +213,9 @@ namespace Diceomancer.Coop.Plugin
             int idx = FindFrame(card);
             int id = idx >= 0 ? _stack[idx].Id : CurrentId;
             Emit("countered_start", id, idx >= 0 ? _stack[idx].Parent : CurrentParent,
-                "card=" + NameOf(card) + (idx >= 0 ? " dur=" + (CoopClock.Seconds - _stack[idx].Start).ToString("0.000") : ""));
-            if (idx >= 0) _stack.RemoveAt(idx);
+                "card=" + NameOf(card) + " enc=" + (idx >= 0 ? _stack[idx].Encounter : _encounterLabel)
+                + (idx >= 0 ? " dur=" + (CoopClock.Seconds - _stack[idx].Start).ToString("0.000") : ""));
+            if (idx >= 0) _stack[idx].Countered = true;   // 不在这里弹出：等 CommandFinished 统一收尾
         }
 
         // CommandCardFinish 的构造位于 `await CardResolveAndCardFeedback()` 之后（正常路径的唯一完成标记）
@@ -189,9 +228,10 @@ namespace Diceomancer.Coop.Plugin
             {
                 var f = _stack[idx];
                 f.FeedbackDone = true;
+                f.FinishCreated = true;
                 Emit("feedback_complete", f.Id, f.Parent,
-                    "card=" + f.CardName + " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
-                    " hpOps=" + f.HpOps + " controlSends=" + f.ControlSends);
+                    "card=" + f.CardName + " enc=" + f.Encounter + " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
+                    " hpOps=" + f.HpOps + " controlSends=" + f.ControlSends + " finish=created");
             }
             else
             {
@@ -203,46 +243,149 @@ namespace Diceomancer.Coop.Plugin
         {
             if (!_enabled) return;
             int idx = FindFeedbackFrame();
-            if (idx >= 0) _stack[idx].FinishExecuteStarted = true;
+            if (idx >= 0) { _stack[idx].FinishExecuteStarted = true; _stack[idx].FinishRunning = true; }
             Emit("finish_execute_start", idx >= 0 ? _stack[idx].Id : CurrentId, idx >= 0 ? _stack[idx].Parent : CurrentParent,
-                "card=" + (idx >= 0 ? _stack[idx].CardName : "?"));
+                "card=" + (idx >= 0 ? _stack[idx].CardName : "?") + " enc=" + (idx >= 0 ? _stack[idx].Encounter : _encounterLabel));
         }
 
-        // CardManager.CardUsed 对 Casted 牌的最后一步（放牌堆/耗竭等 await 之后）→ 近似“卡牌私有收尾完成”
+        // CardManager.CardUsed 对 Casted 牌的最后一步（放牌堆/耗竭等 await 之后）——只是内部里程碑，不是统一完成标记。
         private static void TriggerAddPrefix(object[] __args)
         {
             if (!_enabled || __args == null || __args.Length == 0 || __args[0] == null) return;
             try
             {
                 var trig = __args[0];
-                // TriggerBase.TriggerName 是 public readonly 字段（不是属性）——r33 用 GetProperty 读成 null，
-                // 导致 card_used_complete 从不触发、帧永不弹出。两种都兼容。
                 var tt = trig.GetType();
                 var name = tt.GetField("TriggerName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(trig) as string
                            ?? tt.GetProperty("TriggerName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(trig) as string;
                 if (!string.Equals(name, "CastCardFinished", StringComparison.Ordinal)) return;
-                int idx = FindFeedbackFrame();
-                if (idx >= 0)
-                {
-                    var f = _stack[idx];
-                    Emit("card_used_complete", f.Id, f.Parent,
-                        "card=" + f.CardName + " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
-                        " finishExecStarted=" + (f.FinishExecuteStarted ? "1" : "0") +
-                        " hpOps=" + f.HpOps + " controlSends=" + f.ControlSends);
-                    _stack.RemoveAt(idx);
-                }
-                else
-                {
-                    Emit("card_used_complete", CurrentId, CurrentParent, "(无 FeedbackDone 帧)");
-                }
+                int idx = FindRunningOrFeedbackFrame();
+                Emit("card_used_trigger", idx >= 0 ? _stack[idx].Id : CurrentId, idx >= 0 ? _stack[idx].Parent : CurrentParent,
+                    "card=" + (idx >= 0 ? _stack[idx].CardName : "?") +
+                    " enc=" + (idx >= 0 ? _stack[idx].Encounter : _encounterLabel) +
+                    (idx >= 0 && _stack[idx].FinishRunning ? " finishRunning=1" : ""));
             }
             catch { }
+        }
+
+        // ExecuteNewCommand 在 await Execute() 完成、CommandQueue.Remove 之后同步调用 CommandFinished()
+        // ——这才是 CommandCardFinish.Execute 异步最终完成的统一标记。
+        private static void CommandFinishedPostfix()
+        {
+            if (!_enabled) return;
+            for (int i = _stack.Count - 1; i >= 0; i--)
+            {
+                var f = _stack[i];
+                if (f.FinishRunning && !f.FinishCompleted)
+                {
+                    f.FinishCompleted = true;
+                    Emit("finish_complete", f.Id, f.Parent,
+                        "card=" + f.CardName + " enc=" + f.Encounter +
+                        " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") +
+                        " hpOps=" + f.HpOps + " controlSends=" + f.ControlSends);
+                    _stack.RemoveAt(i);
+                    return;
+                }
+            }
+            // 反制/无 Finish 的来源：CommandResolveCard 命令结束即 resolver 终止
+            for (int i = _stack.Count - 1; i >= 0; i--)
+            {
+                var f = _stack[i];
+                if (!f.FinishCreated)
+                {
+                    Emit("resolver_complete_no_finish", f.Id, f.Parent,
+                        "card=" + f.CardName + " enc=" + f.Encounter +
+                        " countered=" + (f.Countered ? "1" : "0") +
+                        " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000"));
+                    _stack.RemoveAt(i);
+                    return;
+                }
+            }
+        }
+
+        private static void WinPrefix(object __instance)
+        {
+            if (!_enabled) return;
+            Emit("win_entered", CurrentId, CurrentParent, "enc=" + _encounterLabel + " openFrames=" + _stack.Count);
+            _encounterClosed = true;
+        }
+
+        private static void BattleOverCleanupPrefix(object __instance) { CleanupQueuedFinishes(__instance, "battle_over_cleanup"); }
+
+        private static void GameOverCleanupPrefix(object __instance) { CleanupQueuedFinishes(__instance, "gameover_cleanup"); }
+
+        // 战斗收尾清队列前缀：只把“仍在 CommandQueue 且不是当前执行命令”的 CommandCardFinish 视为
+        // 已确认弃置（Cancelled）；正在执行的 Finish（_executingCommand）保留 Running，必须等它自然完成。
+        private static void CleanupQueuedFinishes(object handler, string reason)
+        {
+            if (!_enabled || handler == null) return;
+            try
+            {
+                const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                var t = handler.GetType();
+                var q = t.GetField("CommandQueue", Any)?.GetValue(handler) as System.Collections.IList;
+                var executing = t.GetField("_executingCommand", Any)?.GetValue(handler);
+                int queuedFinishes = 0, cancelled = 0, runningFinishes = 0;
+                if (q != null)
+                {
+                    foreach (var cmd in q)
+                    {
+                        if (cmd == null || !string.Equals(cmd.GetType().Name, "CommandCardFinish", StringComparison.Ordinal)) continue;
+                        queuedFinishes++;
+                        if (ReferenceEquals(cmd, executing))
+                        {
+                            runningFinishes++;
+                            Emit("finish_keep_running", CurrentId, CurrentParent, "reason=" + reason + " enc=" + _encounterLabel);
+                            continue;
+                        }
+                        for (int i = 0; i < _stack.Count; i++)
+                        {
+                            var f = _stack[i];
+                            if (f.FinishCreated && !f.FinishRunning && !f.FinishCompleted && !f.FinishCancelled)
+                            {
+                                f.FinishCancelled = true;
+                                Emit("finish_cancelled", f.Id, f.Parent,
+                                    "card=" + f.CardName + " enc=" + f.Encounter + " reason=" + reason +
+                                    " dur=" + (CoopClock.Seconds - f.Start).ToString("0.000") + " hpOps=" + f.HpOps);
+                                _stack.RemoveAt(i);
+                                cancelled++;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Emit(reason, CurrentId, CurrentParent,
+                    "queuedFinishes=" + queuedFinishes + " running=" + runningFinishes + " cancelled=" + cancelled +
+                    " enc=" + _encounterLabel);
+                _encounterClosed = true;
+            }
+            catch (Exception ex) { Emit("cleanup_error", CurrentId, CurrentParent, ex.Message); }
+        }
+
+        private static void EnsureEncounter()
+        {
+            int node = -1;
+            try { node = PresenceSync.LocalNodeIndex(); } catch { }
+            if (_encounterClosed || node != _lastNode || _encounterLabel == "?")
+            {
+                _encounterGen++;
+                _lastNode = node;
+                _encounterClosed = false;
+                _encounterLabel = (node >= 0 ? node.ToString() : "?") + "#" + _encounterGen;
+            }
+        }
+
+        private static int FindRunningOrFeedbackFrame()
+        {
+            for (int i = _stack.Count - 1; i >= 0; i--)
+                if (_stack[i].FinishRunning && !_stack[i].FinishCompleted) return i;
+            return FindFeedbackFrame();
         }
 
         private static int FindFeedbackFrame()
         {
             for (int i = _stack.Count - 1; i >= 0; i--)
-                if (_stack[i].FeedbackDone) return i;
+                if (_stack[i].FeedbackDone && !_stack[i].FinishRunning && !_stack[i].FinishCompleted && !_stack[i].FinishCancelled) return i;
             return -1;
         }
 

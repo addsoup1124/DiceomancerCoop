@@ -3,13 +3,13 @@ PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2026-12-31 Asia/Shanghai
 
-DiceomancerCoop.dll   17a282a48f018e68ccb894d9dba40749dac3f5efccbf9db1c6366deef0234b5b
+DiceomancerCoop.dll   60a3f534a8d321feaae473a7f59716a00408a5fb7a9fab867164ef02474a4d00
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 79/79 tests pass.
-- Round 33/34 diagnostic build (17A282A4, not packaged in the full zip): ResolutionTrace now also hooks CommandCardFinish.Execute and CardUsed's CastCardFinished trigger (default OFF; enable with
+- Round 35 diagnostic build (60A3F534, not packaged in the full zip): ResolutionTrace now tracks Finish lifecycle (CommandFinished completion, confirmed queue-drop cancellation) and Encounter labels (default OFF; enable with
   DICE_COOP_RESOLUTION_TRACE=1). Trace only, no sync behavior change. See docs/RESOLUTION-TRACE-FINDINGS.md.
 - r21 (D983C566): dual-instance LAN run; shop purchases verified on both sides after removing the test-only 8-gold reserve.
 - r23 (A843F6F0): dual-instance LAN run; loot clicker passed 33 cumulative loot actions with 0 give-ups and 3 relic pickups
@@ -55,4 +55,5 @@ Notes: DICE_COOP_ALLOW_DIRECT=1 enables a test-only Harmony gate on SteamAPI.Res
 local instances keep their A/B env; production behavior unchanged. Test hooks: DICE_COOP_AUTOSTART=1 (host
 LobbyFlow.RequestStart + open career panel), DICE_COOP_AUTO=force (AutoPilot with a real peer), DICE_COOP_AUTO_TRAVEL_CLIENT=1.
 See docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md §22 for the latest state and remaining work.
+
 

@@ -133,3 +133,42 @@ B 第三张 Strike（击杀最后敌人）：
 1. 给 `ResolutionTrace` 加：战斗结束/Win 时取消所有挂起帧（日志 `encounter_end_cancel`）；CommandCardFinish.Execute 的 **async 最终完成**（若可从 state machine 完成判定）或继续以 CardUsed AddTrigger 作为完成标记并说明非 Casted 情况。
 2. 再做一轮 r35 验证：击杀牌在 Win 时能正确关闭，HP 事件不跨战斗误归属；同时确认非 Casted 牌/嵌套生成牌的完成标记。
 3. 把这些事实写进协议不变量后再开始 `ResolutionGroup` Shadow 收集器（不改发送/同步）。
+
+---
+
+# 第三次诊断（r35，2026-01-01 00:27–00:29）：Finish 生命周期 + Encounter 代次 + 清队取消
+
+**构建**：插件 `60A3F534A8D321FEAAE473A7F59716A00408A5FB7A9FAB867164EF02474A4D00`（857,088 B；10 个挂点，仅诊断，默认关闭）；Core 未变 `FB98BE83…`；79 tests passed。
+**证据**：`build/incoming/fullauto-0.4.6.36-20260101-0027-r35-fixlifecycle/`（A/B 日志；运行约 90 秒，内存 ~1.2GB 时关闭）。
+
+## r35 新增诊断逻辑
+- **统一 Finish 完成标记**：挂 `PlayerCommandHandler.CommandFinished`（postfix；它由 `ExecuteNewCommand` 在 `await _executingCommand.Execute()` 完成并 `CommandQueue.Remove(_executingCommand)` 之后同步调用）。`finish_complete` 带 `enc / dur / hpOps / controlSends`。
+- `CardManager.CardUsed` 的 `CastCardFinished` trigger 只再记为 `card_used_trigger`（内部里程碑，不再作为关闭条件；只适用 Casted）。
+- **战斗清队前缀**（`BattleOverResolveAndCleanAllCommand` 与 `GameOverAndCleanAllCommand`）：扫描 `CommandQueue`，对 `CommandCardFinish`：
+  - 不是当前 `_executingCommand`（仍在队列、从未开始）→ 对应帧标记 `finish_cancelled`（`reason=battle_over_cleanup/gameover_cleanup`），帧弹出；
+  - 等于 `_executingCommand`（正在运行）→ `finish_keep_running`，不取消；
+  - 记录 `battle_over_cleanup queuedFinishes=… running=… cancelled=…`。
+- **`BattleManager.Win` 入口**：`win_entered enc=… openFrames=…`，标记 Encounter 关闭；下一个 `execute_start` 生成新 `node#gen` 的 Encounter 标签。
+- `CommandFinishedPostfix` 还会在无 Finish 的情况下（反制/早退）记 `resolver_complete_no_finish` 并关闭帧。
+
+## r35 实测结果
+计数：A `execute_start=5 / feedback_complete=5 / finish_execute_start=4 / finish_complete=4 / finish_cancelled=1 / finish_keep_running=0 / win_entered=2 / battle_over_cleanup=2`；B `7 / 7 / 6 / 6 / 1 / 0 / 2 / 2`。`resolver_complete_no_finish=0`。
+
+- **正常牌**：`finish_complete` 均带正确 Encounter 与帧内 HP/Control 数，例：
+  - A `finish_complete id=1 card=StoneAxe enc=5000#1 dur=0.205 hpOps=1 controlSends=2`
+  - B `finish_complete id=2 card=Strike enc=5000#1 dur=0.198 hpOps=1 controlSends=2`
+- **击杀最后敌人（排队的 Finish 被清队取消）**：
+  - B：`finish_cancelled id=3 card=Strike enc=5000#1 reason=battle_over_cleanup dur=0.140 hpOps=1`；紧接 `battle_over_cleanup queuedFinishes=1 running=0 cancelled=1 enc=5000#1`，随后 `win_entered enc=5000#1 openFrames=0`。
+  - A：`finish_cancelled id=5 card=StoneAxe enc=5004#2 reason=battle_over_cleanup dur=0.184 hpOps=1`；`battle_over_cleanup queuedFinishes=1 running=0 cancelled=1`；`win_entered enc=5004#2 openFrames=0`。
+  - 取消不是超时：是 `BattleOverResolveAndCleanAllCommand` 清队时该 `CommandCardFinish` 仍在 `CommandQueue` 且不是 `_executingCommand`。`hpOps=1` 已在该帧内收集完。
+- **事件顺序**：r35 中 `battle_over_cleanup` 比 `win_entered` 早约 0.38–0.39 秒（B 25.508→25.890；A 80.541→80.924）。即战斗收尾清队可能先于 `Win()` 日志发生；关闭条件不能要求“先 Win 再取消”。
+- **Encounter 以防跨战斗归属**：上一场帧为 `enc=5000#1`（或 `5004#2`），清队后 `openFrames=0`；下一场新帧从 `enc=5004#2`（或下一节点）开始。没有 HP 事件被归到下一场；r35 没有 `状态不一致/状态分叉` 日志。
+- **未覆盖样本**：`finish_keep_running`（Running 中被清队）为 0；非 Casted（Spawn/Copy/Util）来源未出现；反制 0；`GameOverAndCleanAllCommand` 未出现；嵌套/连续多帧未出现。这些仍需专门样本验证。
+
+## 对 CloseReady 的支持结论
+- r35 支持严格版：
+  `AllResolversTerminal && AllFinishTokensTerminal && ActiveHpWriters==0 && PendingHpEvents==0 && (OuterOperationCompleted || (EncounterEnded && EncounterCleanupConfirmed))`
+- Normal：`finish_complete`（CommandFinished，async Execute 后）+ 帧内 HP 事件已收集。
+- Kill shot：`battle_over_cleanup` 确认丢弃排队 Finish → `finish_cancelled`；而非无条件在 Win 时清零；Running 保留；Unknown 不取消。
+- 注意 Encounter 触发顺序：清队确认可能在 `Win()` 之前，EncounterEnded/CleanupConfirmed 需要允许这种实际顺序（两条件最终都成立即可）。
+- 余下待验证：Running-at-cleanup、非 Casted/嵌套/反制/GameOver；r35 通过前不开始正式收集器，本文件只记录诊断结果。
