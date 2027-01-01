@@ -519,3 +519,83 @@ OperationScope #S44  (root=CommandCastCard(Strike), enc=5004#2)
 - **联机旧账未解决**：r38b A 出现 **7 次状态不一致、3 次状态分叉**（例 00:18:00 @#9：本地 `敌=1:22/60,2:24/40` vs 对方 `敌=1:22/60,2:40/40`；00:18:47/49 @#27/#28 连续 2 次后分叉）；B 0；r38a A 1 次不一致、0 分叉；r38c、r38d 两端均 0。仍是 r28–r31 的 HP/校验时点残余，与只读诊断无关。与 GPT 判断一致：事务边界进展不代表旧 HP 时序问题已解决。
 - **未覆盖**：Running-at-cleanup（`finish_keep_running=0`）、反制（`countered_start=0`）、`resolver_complete_no_finish=0`、GameOver 清队（`gameover_cleanup=0`）、真正嵌套帧、Spawn/AutoPlay、遗物→Trigger→孙命令（r38 仍 0）、>20s 未关帧（`stale_frame_warning=0`）；Trigger 异常路径（`trigger_dispatch_exception`/`trigger_abandoned` 均 0，机制未在实机异常中触发）；`skipped_invalid` 无样本。
 - **结论**：r38 完成 GPT 的 P0 验证与修正——异步因果边界（remoteControl 误归）已确认并修正；unscoped 写者定位到 `EnemySync.ApplyScalePayload`（难度缩放，属 Encounter 开战准备）；终态三分类与未知终态 fail-closed 已生效；诊断映射有界化已落地。**仍不冻结协议边界、不做正式 ResolutionGroup**。下一步：先按 GPT 的三层边界定义 EncounterBaseline（含难度缩放）/ OperationScope / EnemyPhaseScope，再开始 `ResolutionGroup` Shadow 收集器；同时补 Running-at-cleanup、反制、GameOver、嵌套、遗物孙命令、Trigger 异常路径样本。
+
+---
+
+# 第七次诊断（r39，2027-01-02 03:21–03:36）：origin 提前、async void 生命周期、EncounterBaseline 影子边界
+
+**目的**：按 GPT 对 r38 的复审，修三件事并建三层边界：① `CurrentScopeForHp` 先分类 origin 再做任何继承（`remoteControl` 不得继承 Trigger/Command）；`other`/`unityUpdate` 不再默认继承执行中命令；② 给 async void 路径加显式生命周期登记（调用点登记 → 恢复沿用 → 完成/异常释放；Scope 关闭要等 `PendingAsyncVoids==0`）；③ 在 `ApplyScalePayload` 这个明确入口建立 `EncounterBaseline` 影子上下文，把难度缩放和 OperationScope/unscoped 彻底分开。仍只诊断，不改同步/发送/时序。
+**最终构建**：插件 `86382998D522F92C6EAE9CF90AA490E98AF07F6A11B17B066F20397E433D2EA9`（908,288 B；**163 个挂点** = r38 的 59 + 34 个 async void 状态机 `MoveNext` 前缀/后缀（68）+ 34 个 async void 调用点前缀 + 2 个 `AsyncVoidMethodBuilder.SetResult/SetException` 前缀）；Core `FB98BE83…` 未变；79 tests passed。
+**运行**：最终构建 r39final，A 03:31:40 / B 03:31:56 启动、03:36:07 两端关闭（约 4.5 分钟，A/B 各 4 场胜利）。归档 `build/incoming/fullauto-0.4.6.36-20270102-0331-r39-final/`（`A-host.log` 1,913,744 B SHA `5ADCC16C…`；`B-client.log` 2,251,650 B SHA `64479C4F…`）。
+**前期试验**：r39first `DF94F096…`（906,240 B；origin 规则+Baseline 已生效、async 尚未成功挂上）归档 `...-20270102-0321-r39-first/`；r39second `F10194A3…` 归档 `...-20270102-0324-r39-second/`；之后确认 HarmonyX 对值类型 `MoveNext` 的 `__instance` 注入会报 `IL Compile Error`，改用"类型级 MoveNext 前后缀 + 调用点前缀 + builder 前缀"方案（见下）。
+**环境**：同 r38（`DICE_COOP_AUTO=force`、`DICE_COOP_AUTOSTART=1`、`DICE_COOP_AUTOLINK=1`、`DICE_COOP_AUTO_TRAVEL_CLIENT=1`、`DICE_COOP_PLAY=2`、`DICE_COOP_ALLOW_DIRECT=1`、`DICE_COOP_RESOLUTION_TRACE=1`）；SAVE_TAG R39A..R39J；A 跑前临时 LAN、跑完已还原 Steam/GameAppId；无残留进程。
+
+## r39 实现
+
+- **A. origin 提前与收紧**（`CurrentScopeForHp(out origin, out stackHint, out baseline)`；`ClassifyOrigin`；`IsIdentifiedCommandChain`）：
+  - 归属顺序：① 显式 `EncounterBaseline` 上下文 → baseline；② 先取调用栈分类 origin；`origin=remoteControl` → **立即 unscoped**（不再先看 Trigger/async/命令）；③ async void 恢复上下文（`_asyncStack` 栈顶 Lease 的 Scope，可为 null → 保持 unscoped）；④ Trigger 同步派发栈顶；⑤ 仅当 origin 属于**已识别的本地命令执行链**（`subcommand` / `commandExec` / 调用栈里出现当前执行命令自己的 `<Execute>d__` 状态机续体 `<ExecType>/<...>d__`）才继承 `_executingCommand` 的 Scope；`other` / `unityUpdate` / `none` 一律不继承（→ `unscoped_shared_write`，note 区分 `unrecognized_origin` / `unity_update_callback` 等）。
+  - `ClassifyOrigin` 修正：用 `<ExecuteNewSubCommand>d__`、`.ResolveSubCommand` 识别 subcommand，用 `<ExecuteNewCommand>d__` 识别命令循环（r38 的 `PlayerCommandHandler.ExecuteNewCommand` 字符串匹配因嵌套类型名从未命中）；`StackHint` 对编译器生成状态机带出 `声明类/状态机名`（如 `CommandResolveCard/<Execute>d__…`）。
+- **B. async void 生命周期登记**：
+  - 扫描游戏程序集：`<>t__builder` 字段类型名含 `AsyncVoid` 的嵌套状态机共 **34** 个（另有 3 个属于 `PlayerCommandHandler` 的命令驱动循环 `ExecuteNewCommand/ExecuteNewSubCommand/ExecuteCommandNotInGame`，被排除——它们是命令执行器本身，不是"某条命令的后代异步工作"；扫描到的其他 445 个 builder 字段是 `AsyncUniTaskMethodBuilder`，本轮不跟踪）。
+  - **调用点**：解析状态机名 `<Method>d__N` → 在原 async void 方法上挂前缀 `AsyncVoidCallsitePrefix`（34/34 成功）：`CreateAsyncLeaseForType` 在**调用者同步上下文**里按 `CurrentScopeForAsyncVoidStart` 登记 Lease（优先父 async void → Trigger → 已识别命令链 → 否则 unscoped），`scope.PendingAsyncVoids++`，发 `async_void_begin av=#A… sm=… scope=… startOrigin=…`。
+  - **恢复**：值类型状态机的 `MoveNext` 不能带 `__instance` 注入（HarmonyX 报 `IL Compile Error`；已离线/实机确认），所以挂**类型级** Prefix/Postfix（`MethodBase __originalMethod`）：prefix 取该状态机类型最近登记未结束的 Lease 压入 `_asyncStack`，postfix 弹栈。期间 `CurrentScopeForHp` / `OnTriggerBegin` / `EnqueuePostfix` 都把 `_asyncStack` 作为比 `_executingCommand` 更具体的因果上下文（async 续体里派发的 Trigger、入队的命令继承 Lease 的 Scope；若 Lease 的 Scope 为 null，则开新的根 Scope 或标 unscoped，**不会**猜给正在执行的命令）。
+  - **释放**：`AsyncVoidMethodBuilder.SetResult()` / `SetException(Exception)` 前缀（类型级，不注入 __instance）→ `CloseTopAsyncLeaseFromBuilder`：先校验调用栈里出现栈顶 Lease 的状态机名（防止未登记的 async void 完成把外层 Lease 误关），然后 `CloseAsyncLease(why=completed/exception)`，`PendingAsyncVoids--`，`TryCloseScope`。
+  - **Scope 关闭门**：`TryCloseScope` 增加 `PendingAsyncVoids==0`；否则 `scope_close_blocked reason=pendingAsyncVoid pendingAsyncVoids=N`（不按时间放行），等 async void 完成后再 `scope_close_ready why=async_void_end:<why>`。
+- **C. EncounterBaseline 影子上下文**：
+  - `NoteBaselineBegin/End`（`BaselineScope`：id `#B…`、kind、detail、hpProduced/hpSent/writersOpened/activeWriters/pendingHpSend；`baseline_begin`/`baseline_end`/`baseline_close_blocked`/`baseline_end_out_of_order`）。
+  - **唯一显式入口**：`EnemySync.ApplyScalePayload`（房主难度包 `EnemyScaleAction`，round/node/mult 写入 detail）——在 `_applying = true` 前 `NoteBaselineBegin("EnemyScale", …)`，在既有 `finally` 里 `NoteBaselineEnd(…, "apply_done")`。只加诊断调用，不改写入/广播/回执。**不是**把所有远端 Control HP 写入都当 Baseline（`remoteControl` 只是传输来源；由 origin 分类统一排除，只有这个明确入口进 baseline）。
+  - Baseline 生效时，HP writer / HP 事件归 baseline 计数（`writer_open`/`hp_event_produced` 带 `baseline=#B…`，`hp_event_sent` 递减 baseline 计数），不进任何 OperationScope，也不标 unscoped；`baseline_end` 带 `activeWriters/pendingHpSend`（>0 时 `baseline_close_blocked`）。
+- **D. 三层模型**：`OpScope.Layer`：默认 `Operation`；根命令为 `CommandIntentionFulfill / CommandIntentionTriggered / CommandEnemyDeath` 时标 `EnemyPhase`（暂为层标签，生命周期沿用同一诊断条件；未另建独立 EnemyPhase 状态机）；`EncounterBaseline` 用独立 `BaselineScope` 对象与栈，与 OperationScope 完全分开。`scope_begin`/`scope_close_ready` 输出 `layer=`。
+- 其它：`MapStats` 增加 `asyncStack/asyncLeases/baselineStack/hpBaselines`；`scope_stale_warning` 带 `pendingAsync`；新增 `CountAsyncLeases()`。只读诊断，不改同步/发送；`DamageEvents.cs`/`GameAdapterBridge.cs`/`DiceCoopPlugin.cs` 本轮无改动；`EnemySync.cs` 仅 `ApplyScalePayload` 加两处诊断调用。
+
+## r39final 实测计数
+
+| 事件/指标 | A(host) | B(client) |
+|---|---|---|
+| execute_start | 31 | 43 |
+| finish_complete / finish_cancelled | 29 / 2 | 41 / 2 |
+| win_entered | 4 | 4 |
+| scope_begin / scope_close_ready | 189 / 186 | 247 / 244 |
+| 末尾未关闭 Scope | `#S1 CommandPlot`、`#S2 CommandSceneTransitAnimation`、`#S3 CommandSpecialAction`（3 个 unknownTerminal，同 r38） | 同左 |
+| scope_close_blocked（事件数/原因） | 6：`pendingAsyncVoid×3`（后由 async 结束关闭）、`unknownTerminal×3` | 9：`pendingAsyncVoid×6`、`unknownTerminal×3` |
+| `scope_close_ready why=async_void_end` | 3 | 5 |
+| scope_stale_warning | 6（3 个 unknown 菜单 Scope × 2） | 6 |
+| async_void_begin / end | 190 / 190 | 171 / 170（关闭时 1 个 pending：`#A171 NumberPopOff/<PopOffAndDie>d__3`，scope=unscoped、startOrigin=idle:other，不阻塞任何 Scope） |
+| baseline_begin / end | 0 | 5（`#B1..#B5`，EnemyScale round 1–5；每次 end：`activeWriters=0、pendingHpSend=0`，hpProduced=2/4/5/4/6） |
+| hp_writer_open origin 分布 | asyncVoid 9、subcommand 33、other 8 | baseline 21、asyncVoid 10、subcommand 36、other 4 |
+| hp_event_produced（scoped+baseline） / unscoped | 16 / 13 | 39 / 12 |
+| hp_event_sent | 29（=16+13） | 51（=39+12） |
+| unscoped_shared_write origin 分布 | asyncVoid 9、other 4 | asyncVoid 10、other 2 |
+| 状态不一致 / 状态分叉 | 1 / 0 | 0 / 0 |
+
+- 异常均 0（`async_void_error/exception`、`baseline_end_out_of_order`、`baseline_close_blocked`、`scope_activity_after_close`、`cleanup_error`、`finish_complete_contradiction`、`trigger_end_unknown/out_of_order`、`trigger_abandoned/dispatch_exception`）。
+- `resolver_complete_after_close`：r39 未单独统计（与 r38 同义：击杀清队时 Resolve 尚在执行、其排队 Finish 已取消、帧先关；非错配）。
+
+## 关键实证
+
+### 1. async void Lease 正确阻止 Scope 过早关闭，并在完成时释放
+- A `#S10 root=CommandGainGeneratedRelic`：t=27.156 `async_void_begin av=#A14 sm=RelicManager/<AddTriggeredRelicToPlayerVisual>d__34 scope=#S10 startOrigin=command exec=CommandGainGeneratedRelic`（`PendingAsyncVoids=1`）；t=27.190 Scope 其余条件已满足但 `scope_close_blocked … reason=pendingAsyncVoid pendingAsyncVoids=1 why=cmd_terminal:completed`；t=27.442 `async_void_end av=#A14 scope=#S10 why=completed … scopePendingAsync=0` → 同一时刻 `scope_close_ready #S10 … PendingAsyncVoids=0 … why=async_void_end`。
+- B `#S89 root=CommandEndTurn`：被 `DialogueSystem/<ShowDialogue>d__8`（#A72，18ms）、`Character/<RemoveSpecialState>d__73`（#A76，401ms）等 Lease 拦住，直到最后一个结束后才关闭（`scope_close_ready … dur=5.672 … why=async_void_end`）；`#S103 root=CommandEndTurn` 同样（dur=5.367）。A `#S109 root=CommandCastCard(StoneAxe) dur=0.605 asyncVoids=2`。
+- 结论：`RootCompleted && PendingCommands==0` 不代表没有异步后代；r39 的 `PendingAsyncVoids` 做到了"调用开始登记、恢复沿用、完成释放、Scope 等它"。
+
+### 2. `other` / asyncVoid 不再继承执行中命令（GPT §2、§4）
+- **B**：`unscoped_shared_write he=28 kind=deltaBatch exec=CommandResolveCard(Strike) origin=other trigDepth=0 asyncDepth=0 note=unrecognized_origin(未验证来源；不按 executing command 归属)`；栈 `Character.TakeDamage ← Damage/<DealDamage>d__1.MoveNext ← AsyncUniTask`2.Run ← AwaiterActions.Continuation ← UniTaskCompletionSourceCore.TrySetResult ← AsyncUniTask`2.SetResult ← Damage/<AdjustDamage>d__4.MoveNext …`。A 同类 `he=14`（exec=CommandResolveCard(StoneAxe)）。r38 这些会因 `_executingCommand` 非空被归给当前命令；r39 标 unscoped（`other` 未识别来源，不猜测）。**这是 r39 有意保留的"未验证来源"桶**：很可能属于当前命令的 UniTask 异步伤害链，但调用栈里看不到命令/driver，需后续把 UniTask 续体链纳入因果传播。
+- **B**：`unscoped_shared_write he=3 kind=set exec=CommandTriggeredRelic origin=asyncVoid trigDepth=0 asyncDepth=1 note=no_causal_context`；栈 `RNumber…SetRNumberByNumberInfo ← … SetNumberInstructionRoll/<SubmitRNumberChange>d__1.MoveNext ← … RollNumberManager/<SubmitChangeRNumber>…`。对应 Lease：`async_void_begin sm=RollNumberManager/<SubmitChangeRNumber>d__61 scope=unscoped startOrigin=idle:other exec=CommandTriggeredRelic`——调用点处调用栈是 UniTask 续体（`other`），无法证明属于正在执行的 CommandTriggeredRelic，故 Lease 的 Scope 为 null；其续体里写 HP 一律 unscoped（即使 `_executingCommand` 非空）。r38 的 `other` viaExec 归属被 r39 显式撤销，符合 GPT "不要只因 `_executingCommand` 非空就归属"。
+- A `asyncVoid` unscoped 9 + `other` 4；B `asyncVoid` 10 + `other` 2；两端 `remoteControl` unscoped 均为 **0**（难度缩放已全部进 baseline）。
+
+### 3. EncounterBaseline：难度缩放 HP 写入归 baseline，而非 OperationScope / unscoped
+- B 5 次 `baseline_begin kind=EnemyScale round=N node=… mult=2`（exec 分别为 CommandStartBattlePhase / CommandTriggeredRelic / CommandCardEffectNoCast / -，origin 均为 remoteControl）→ `baseline_end … hpProduced=2/4/5/4/6 hpSent 相同 writersOpened 相同 activeWriters=0 pendingHpSend=0 why=apply_done`。对应 `hp_writer_open … baseline=#B… origin=baseline`、`hp_event_produced … baseline=#B…`；**不再**出现 r38 的 `unscoped origin=remoteControl`，也不再归给当时正在执行命令的 Scope。A 无难度包（host），baseline=0。
+- 说明：`remoteControl` 只是传输来源；r39 的 baseline 只来自 `ApplyScalePayload` 的显式 `NoteBaselineBegin`，不是按 origin 泛化。`CurrentScopeForHp` 新顺序里 baseline 优先于 origin 分类（否则 remoteControl 会被排除出 baseline）；r39 样本中所有 remoteControl HP 写入都在 baseline 内，未出现"remoteControl 在 Trigger 栈非空时"的单独反例——顺序在代码上已保证，但该分支未被样本直接验证。
+
+### 4. Trigger / 映射 / 其它
+- 映射：r39 末尾 A `cmdRegs=0、finishMap=0、resolveMap=0、trigStack=0、asyncStack=0、asyncLeases=0、baselineStack=0、writers=0、liveScopes=3、closedScopes=64、cmdTombs=128、finishTombs/resolveTombs=30`；B 相同量级（关前快照 `asyncLeases=1`，即上面那个 end 时的 pending）。映射有界化保持。
+- 3 个菜单 unknown Scope（#S1/#S2/#S3）仍是 `unknown_removal` → 永不 close_ready、每 120s `scope_stale_warning`（r39 各 6 次）；`cmd_terminal_inferred=0`（无 skipped_invalid 样本）、`cleanup_dropped` 正常。
+- `trigger_end_unknown/out_of_order/abandoned/dispatch_exception` 仍 0；`PendingTriggers` 等机制未在异常中触发。
+- 残留联机：r39final A 1 次 `状态不一致`、0 分叉；B 0；仍是 r28–r31 的 HP/校验时点残余。
+- 未覆盖：Running-at-cleanup、反制、GameOver 清队、真正嵌套帧、Spawn/AutoPlay、遗物→Trigger→孙命令、>20s 未关帧、`skipped_invalid`、Trigger 异常路径；`EnemyPhaseScope` 目前只是 `Layer` 标签（根为 `CommandIntentionFulfill/CommandIntentionTriggered/CommandEnemyDeath`），未做独立生命周期验证。
+
+## r39 结论
+
+- GPT 复审 §2/§4 的三项 P0 已落地并验证：origin 分类提前且只有已识别命令链继承命令 Scope（`other`/`unityUpdate` 不再继承）；async void 有显式 Lease 生命周期且 `PendingAsyncVoids` 真正拦住 Scope 过早关闭（A `#S10`、B `#S89/#S103` 实证）；`ApplyScalePayload` 进 `EncounterBaseline` 影子上下文（B 5 轮难度包、21 条 HP 写入全部归 baseline）。
+- 新暴露的边界：`other`（UniTask 伤害续体）与 `asyncVoid` 中 Scope 为 null 的 `SubmitChangeRNumber` 写入现在是 unscoped——这是按 GPT "未验证来源不猜" 的保守结果；后续需把 **UniTask 异步链**的因果身份也传播起来（或对已知调用点做显式 Lease），而不是恢复 `_executingCommand` 推断。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**：三层模型（EncounterBaseline / OperationScope / EnemyPhaseScope 标签）已在诊断中建立；待运行更长样本、补齐 P1 覆盖，并解决 UniTask 链与 `other` 的因果归属后再进入 `ResolutionGroup` Shadow 阶段。

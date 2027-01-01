@@ -1669,6 +1669,9 @@ namespace Diceomancer.Coop.Plugin
 
             int applied = 0;
             int missing = 0;
+            // r39 诊断：难度缩放是 EncounterBaseline（开战准备）的显式入口，不是 OperationScope；
+            // 也不把所有远端 Control HP 写入都当 Baseline —— 只在这个明确入口标记（只读诊断，不改变写入/广播行为）。
+            int traceBaseline = ResolutionTrace.NoteBaselineBegin("EnemyScale", "round=" + act.Round + " node=" + act.BattleNode + " mult=" + act.Mult);
             _applying = true;
             try
             {
@@ -1726,6 +1729,7 @@ namespace Diceomancer.Coop.Plugin
             finally
             {
                 _applying = false;
+                ResolutionTrace.NoteBaselineEnd(traceBaseline, "apply_done");
             }
 
             if (missing > 0)

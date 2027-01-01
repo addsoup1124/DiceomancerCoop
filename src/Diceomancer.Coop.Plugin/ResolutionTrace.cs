@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Text;
 using HarmonyLib;
 using UnityEngine;
@@ -135,6 +136,8 @@ namespace Diceomancer.Coop.Plugin
             public double OpenedAt;
             /// <summary>r37：writer 租约按唯一 ID 配对（不再按 source 反查），并记录开租约时的 OperationScope。</summary>
             public OpScope Scope;
+            /// <summary>r39：若开租约时处于显式 EncounterBaseline 上下文（如难度缩放），记录 baseline 而不是 Scope。</summary>
+            public BaselineScope Baseline;
         }
 
         private static readonly List<CleanupAttempt> _cleanupStack = new List<CleanupAttempt>();
@@ -295,12 +298,142 @@ namespace Diceomancer.Coop.Plugin
                     }
                 }
 
+                // r39：给所有 async void 状态机（字段 <>t__builder 的类型为 AsyncVoidMethodBuilder）的 MoveNext 挂 Prefix/Postfix/Finalizer。
+                // 排除 PlayerCommandHandler 的三个命令驱动循环（它们是命令执行器本身，不是"某条命令的后代异步工作"）。
+                int asyncPatched = 0, asyncSkipped = 0, builderFieldSeen = 0, builderUnmatched = 0;
+                int asyncCallsitePatched = 0, asyncCallsiteFailed = 0;
+                Type avbType = null;
+                string builderSample = "";
+                string asyncErrSample = "";
+                {
+                    Type[] allAsyncTypes;
+                    try { allAsyncTypes = asm.GetTypes(); }
+                    catch (ReflectionTypeLoadException rtle2) { allAsyncTypes = rtle2.Types; }
+                    if (allAsyncTypes != null)
+                    {
+                        for (int i = 0; i < allAsyncTypes.Length; i++)
+                        {
+                            var t = allAsyncTypes[i];
+                            if (t == null || t.IsAbstract || t.IsInterface || t.ContainsGenericParameters) continue;
+                            if (t.DeclaringType == null) continue;
+                            if (t.DeclaringType == pchT) { asyncSkipped++; continue; }
+                            FieldInfo builderField = null;
+                            try { builderField = t.GetField("<>t__builder", Any); } catch { }
+                            if (builderField == null)
+                            {
+                                // 兼容：字段名可能不同 —— 扫描名字里带 builder 的实例字段
+                                FieldInfo[] fs = null;
+                                try { fs = t.GetFields(Any); } catch { }
+                                if (fs != null)
+                                    for (int k = 0; k < fs.Length; k++)
+                                        if (fs[k] != null && fs[k].Name != null && fs[k].Name.IndexOf("builder", StringComparison.OrdinalIgnoreCase) >= 0) { builderField = fs[k]; break; }
+                            }
+                            if (builderField == null) continue;
+                            string btn = builderField.FieldType != null ? builderField.FieldType.Name : "";
+                            builderFieldSeen++;
+                            if (btn.IndexOf("AsyncVoid", StringComparison.OrdinalIgnoreCase) < 0)
+                            {
+                                builderUnmatched++;
+                                if (builderSample.Length < 240) builderSample += btn + "(" + t.Name + ") ";
+                                continue;
+                            }
+                            if (avbType == null) avbType = builderField.FieldType;
+                            MethodInfo mn = null;
+                            try { mn = t.GetMethod("MoveNext", Any, null, Type.EmptyTypes, null); } catch { }
+                            if (mn == null)
+                            {
+                                try
+                                {
+                                    var ms = t.GetMethods(Any);
+                                    for (int k = 0; k < ms.Length; k++)
+                                    {
+                                        if (ms[k] == null) continue;
+                                        var nm = ms[k].Name ?? "";
+                                        if ((nm == "MoveNext" || nm.EndsWith(".MoveNext", StringComparison.Ordinal)) && ms[k].GetParameters().Length == 0) { mn = ms[k]; break; }
+                                    }
+                                }
+                                catch { }
+                            }
+                            if (mn == null)
+                            {
+                                if (asyncErrSample.Length < 300) asyncErrSample += t.Name + ":noMoveNext | ";
+                                continue;
+                            }
+                            try
+                            {
+                                // 值类型 MoveNext 只能挂"类型级"前后缀（不注入 __instance，否则 HarmonyX 报 IL Compile Error）。
+                                // MoveNext 只负责按类型压栈/弹栈 Lease；登记/释放见调用点前缀与 AsyncVoidMethodBuilder 前缀。
+                                harmony.Patch(mn,
+                                    prefix: new HarmonyMethod(hook(nameof(AsyncVoidMoveNextPrefix))),
+                                    postfix: new HarmonyMethod(hook(nameof(AsyncVoidMoveNextPostfix))));
+                                patched += 2;
+                                asyncPatched++;
+                                // 调用点：原 async void 方法（class 实例方法）→ 登记 Lease
+                                string smName = t.Name ?? "";
+                                int lt = smName.IndexOf('<'), gt = smName.IndexOf('>');
+                                if (lt == 0 && gt > 1)
+                                {
+                                    string methodName = smName.Substring(1, gt - 1);
+                                    MethodInfo callsite = null;
+                                    try
+                                    {
+                                        var cms = t.DeclaringType.GetMethods(Any);
+                                        for (int k = 0; k < cms.Length; k++)
+                                        {
+                                            if (cms[k] == null || cms[k].IsStatic || cms[k].Name != methodName) continue;
+                                            if (cms[k].ContainsGenericParameters) continue;
+                                            callsite = cms[k]; break;
+                                        }
+                                    }
+                                    catch { }
+                                    if (callsite != null && !_asyncCallsiteToSm.ContainsKey(callsite))
+                                    {
+                                        try
+                                        {
+                                            _asyncCallsiteToSm[callsite] = t;
+                                            harmony.Patch(callsite, prefix: new HarmonyMethod(hook(nameof(AsyncVoidCallsitePrefix))));
+                                            patched += 1;
+                                            asyncCallsitePatched++;
+                                        }
+                                        catch { asyncCallsiteFailed++; _asyncCallsiteToSm.Remove(callsite); }
+                                    }
+                                    else if (callsite == null) asyncCallsiteFailed++;
+                                }
+                                else asyncCallsiteFailed++;
+                            }
+                            catch (Exception pex)
+                            {
+                                if (asyncErrSample.Length < 400)
+                                {
+                                    string inner = pex.InnerException != null ? pex.InnerException.GetType().Name + ":" + pex.InnerException.Message : "";
+                                    string st = pex.StackTrace != null ? pex.StackTrace.Replace("\n", " ").Replace("\r", " ") : "";
+                                    if (st.Length > 120) st = st.Substring(0, 120);
+                                    asyncErrSample += t.DeclaringType.Name + "/" + t.Name + ":" + pex.GetType().Name + ":" + pex.Message + (inner.Length > 0 ? " INNER=" + inner : "") + (st.Length > 0 ? " ST=" + st : "") + " | ";
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // r39：AsyncVoidMethodBuilder.SetResult/SetException 前缀 —— 类型级（不注入 __instance）收尾栈顶 Lease。
+                if (avbType != null)
+                {
+                    try
+                    {
+                        var setRes = avbType.GetMethod("SetResult", Any, null, Type.EmptyTypes, null);
+                        if (setRes != null) { harmony.Patch(setRes, prefix: new HarmonyMethod(hook(nameof(AsyncVoidSetResultPrefix)))); patched++; }
+                        var setExc = avbType.GetMethod("SetException", Any, null, new[] { typeof(Exception) }, null);
+                        if (setExc != null) { harmony.Patch(setExc, prefix: new HarmonyMethod(hook(nameof(AsyncVoidSetExceptionPrefix)))); patched++; }
+                    }
+                    catch { }
+                }
+
                 var bmT = asm.GetType("Combat.BattleWorld.BattleManager", false);
                 var winM = bmT?.GetMethod("Win", Any, null, Type.EmptyTypes, null);
                 if (winM != null) { harmony.Patch(winM, prefix: new HarmonyMethod(hook(nameof(WinPrefix)))); patched++; }
 
                 _enabled = patched > 0;
-                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r38 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断）" : "未找到挂点，未启用"));
+                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r39 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "）" + builderSample + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
             }
             catch (Exception ex)
             {
@@ -1041,7 +1174,8 @@ namespace Diceomancer.Coop.Plugin
             {
                 Frame f = TopFrame;
                 string origin, hint;
-                OpScope s = CurrentScopeForHp(out origin, out hint);
+                BaselineScope baseline;
+                OpScope s = CurrentScopeForHp(out origin, out hint, out baseline);
                 var w = new WriterLease
                 {
                     Id = ++_nextWriter,
@@ -1049,23 +1183,35 @@ namespace Diceomancer.Coop.Plugin
                     Parent = f != null ? f.Parent : -1,
                     Source = source ?? "?",
                     OpenedAt = CoopClock.Seconds,
-                    Scope = s
+                    Scope = s,
+                    Baseline = baseline
                 };
                 _writers.Add(w);
-                if (s != null)
+                if (baseline != null)
+                {
+                    baseline.ActiveWriters++;
+                    baseline.WritersOpened++;
+                }
+                else if (s != null)
                 {
                     s.ActiveWriters++;
                     if (s.Closed)
                         Emit("scope_activity_after_close", -1, -1, "scope=" + ScopeTag(s.Id) + " phase=hp_writer_open w=" + w.Id + " source=" + w.Source);
                 }
-                // r38：归属只靠全局 _executingCommand（没有 Trigger 上下文）时，附上调用栈与来源分类：
-                // origin=remoteControl（CoopRuntime.ExecuteControlBody）不再归入执行中命令的 Scope → unscoped_shared_write。
-                string how = _triggerStack.Count > 0
-                    ? " viaTrigger=" + _triggerStack[_triggerStack.Count - 1].Name
-                    : " origin=" + origin + " viaExec=" + (s != null ? "1" : "0") + " stack=" + hint;
+                // r39：归属来源（baseline / trigger / asyncVoid / commandExec / subcommand / 其它 unscoped）与调用栈；
+                // 只有已识别的本地链路才带 viaExec=1。
+                string how;
+                if (baseline != null)
+                    how = " origin=baseline";
+                else if (string.Equals(origin, "trigger", StringComparison.Ordinal) && _triggerStack.Count > 0)
+                    how = " viaTrigger=" + _triggerStack[_triggerStack.Count - 1].Name + " origin=trigger";
+                else
+                    how = " origin=" + origin + " viaExec=" + (s != null ? "1" : "0") + " stack=" + hint;
                 Emit("hp_writer_open", f != null ? f.Id : -1, f != null ? f.Parent : -1,
                     "w=" + w.Id + " source=" + w.Source + " frame=" + w.FrameId + " activeWriters=" + _writers.Count +
-                    " scope=" + (s != null ? ScopeTag(s.Id) : "unscoped") + (s != null ? " scopeWriters=" + s.ActiveWriters : "") +
+                    (baseline != null
+                        ? " baseline=" + BaselineTag(baseline.Id) + " baselineWriters=" + baseline.ActiveWriters
+                        : " scope=" + (s != null ? ScopeTag(s.Id) : "unscoped") + (s != null ? " scopeWriters=" + s.ActiveWriters : "")) +
                     " exec=" + DescribeCommand(ExecutingCommand(HandlerInstance())) + how);
                 return w.Id;
             }
@@ -1092,15 +1238,19 @@ namespace Diceomancer.Coop.Plugin
                 for (int i = 0; i < _open.Count; i++) if (_open[i].Id == w.FrameId) { owner = _open[i]; break; }
                 bool frameStillOpen = w.FrameId < 0 || owner != null;
                 OpScope s = w.Scope;
-                if (s != null && s.ActiveWriters > 0) s.ActiveWriters--;
+                BaselineScope b = w.Baseline;
+                if (b != null) { if (b.ActiveWriters > 0) b.ActiveWriters--; }
+                else if (s != null && s.ActiveWriters > 0) s.ActiveWriters--;
                 string ev = frameStillOpen ? "hp_writer_close" : "hp_writer_close_after_frame";
                 Emit(ev, owner != null ? owner.Id : w.FrameId, owner != null ? owner.Parent : w.Parent,
                     "w=" + w.Id + " source=" + w.Source + " frame=" + w.FrameId +
                     " dur=" + (CoopClock.Seconds - w.OpenedAt).ToString("0.000") +
                     " frameStillOpen=" + (frameStillOpen ? "1" : "0") + " activeWriters=" + _writers.Count +
-                    " scope=" + (s != null ? ScopeTag(s.Id) : "unscoped") +
-                    (s != null ? " scopeWriters=" + s.ActiveWriters + " scopeClosed=" + (s.Closed ? "1" : "0") : ""));
-                if (s != null) TryCloseScope(s, "hp_writer_close");
+                    (b != null
+                        ? " baseline=" + BaselineTag(b.Id) + " baselineWriters=" + b.ActiveWriters + " baselineEnded=" + (b.Ended ? "1" : "0")
+                        : " scope=" + (s != null ? ScopeTag(s.Id) : "unscoped") +
+                          (s != null ? " scopeWriters=" + s.ActiveWriters + " scopeClosed=" + (s.Closed ? "1" : "0") : "")));
+                if (b == null && s != null) TryCloseScope(s, "hp_writer_close");
             }
             catch { }
         }
@@ -1114,7 +1264,8 @@ namespace Diceomancer.Coop.Plugin
             _hpPendingSend++;
             Frame f = TopFrame;
             string origin, hint;
-            OpScope s = CurrentScopeForHp(out origin, out hint);
+            BaselineScope baseline;
+            OpScope s = CurrentScopeForHp(out origin, out hint, out baseline);
             if (f != null)
             {
                 f.HpOps++;
@@ -1122,9 +1273,20 @@ namespace Diceomancer.Coop.Plugin
             }
             if (f == null && _lastClosedFrameId >= 0) _hpAfterClose++;
 
-            if (s != null)
+            if (baseline != null)
             {
-                // 归属来自**当前执行命令/当前 Trigger 派发**的 Scope，不来自时间或"最近关闭的帧"。
+                // r39：显式 EncounterBaseline 上下文（如难度缩放 ApplyScalePayload）：归 baseline 计数，不进任何 Scope、不算 unscoped。
+                baseline.HpProduced++;
+                baseline.PendingHpSend++;
+                _hpEventBaseline[he] = baseline;
+                Emit("hp_event_produced", f != null ? f.Id : -1, f != null ? f.Parent : -1,
+                    "he=" + he + " kind=" + kind + " " + detail + " frame=" + (f != null ? f.Id : -1) +
+                    " baseline=" + BaselineTag(baseline.Id) + " origin=baseline exec=" + DescribeCommand(ExecutingCommand(HandlerInstance())) +
+                    " baselinePendingSend=" + baseline.PendingHpSend + " globalPendingSend=" + _hpPendingSend + " enc=" + _encounterLabel);
+            }
+            else if (s != null)
+            {
+                // 归属来自**当前执行命令/当前 Trigger 派发/当前 async void 续体**的 Scope，不来自时间或"最近关闭的帧"。
                 s.HpProduced++;
                 s.PendingHpSend++;
                 _hpEventScope[he] = s;
@@ -1132,7 +1294,7 @@ namespace Diceomancer.Coop.Plugin
                 Emit("hp_event_produced", f != null ? f.Id : -1, f != null ? f.Parent : -1,
                     "he=" + he + " kind=" + kind + " " + detail + " frame=" + (f != null ? f.Id : -1) +
                     " scope=" + ScopeTag(s.Id) + " exec=" + DescribeCommand(ExecutingCommand(HandlerInstance())) +
-                    " origin=" + origin + " trigDepth=" + _triggerStack.Count +
+                    " origin=" + origin + " trigDepth=" + _triggerStack.Count + " asyncDepth=" + _asyncStack.Count +
                     (f == null && _lastClosedFrameId >= 0
                         ? " afterFrameClose=1 lastClosedFrame=" + _lastClosedFrameId + " frameCloseAge=" + (CoopClock.Seconds - _lastClosedAt).ToString("0.000")
                         : "") +
@@ -1143,17 +1305,20 @@ namespace Diceomancer.Coop.Plugin
             else
             {
                 // 没有可证明的因果上下文：标 unscoped_shared_write，绝不按时间归到上一张牌。
-                // r38：origin=remoteControl 表示"本地命令 await 期间，远端 Control 消息的本地应用写了 HP"——
-                // 这是与执行中命令无因果关系的外部回调，明确不归入该命令的 Scope。
+                // r39：remoteControl / unityUpdate / other / none 都不继承执行中命令的 Scope；origin 说明实际来源。
+                string note = string.Equals(origin, "remoteControl", StringComparison.Ordinal)
+                    ? "remote_control_apply_during_local_command(非本地命令因果)"
+                    : string.Equals(origin, "unityUpdate", StringComparison.Ordinal)
+                        ? "unity_update_callback(未识别为本地命令因果)"
+                        : string.Equals(origin, "other", StringComparison.Ordinal)
+                            ? "unrecognized_origin(未验证来源；不按 executing command 归属)"
+                            : "no_causal_context";
                 Emit("unscoped_shared_write", f != null ? f.Id : -1, f != null ? f.Parent : -1,
                     "he=" + he + " kind=" + kind + " " + detail + " frame=" + (f != null ? f.Id : -1) +
                     " exec=" + DescribeCommand(ExecutingCommand(HandlerInstance())) + " origin=" + origin +
-                    " trigDepth=" + _triggerStack.Count +
+                    " trigDepth=" + _triggerStack.Count + " asyncDepth=" + _asyncStack.Count +
                     (_lastClosedFrameId >= 0 ? " lastClosedFrame=" + _lastClosedFrameId + " (仅记录，不据此归属)" : "") +
-                    " globalPendingSend=" + _hpPendingSend +
-                    " note=" + (string.Equals(origin, "remoteControl", StringComparison.Ordinal)
-                        ? "remote_control_apply_during_local_command(非本地命令因果)"
-                        : "no_executing_registered_command_and_no_trigger_dispatch") +
+                    " globalPendingSend=" + _hpPendingSend + " note=" + note +
                     " stack=" + hint);
             }
             return he;
@@ -1194,13 +1359,20 @@ namespace Diceomancer.Coop.Plugin
             OpScope scoped;
             _hpEventScope.TryGetValue(he, out scoped);
             _hpEventScope.Remove(he);
+            BaselineScope bl;
+            _hpEventBaseline.TryGetValue(he, out bl);
+            _hpEventBaseline.Remove(he);
+            string tag = scoped != null ? " scope=" + ScopeTag(scoped.Id) + " scopePendingSend=" + scoped.PendingHpSend
+                       : bl != null ? " baseline=" + BaselineTag(bl.Id) + " baselinePendingSend=" + bl.PendingHpSend : "";
             if (ok)
             {
                 _hpSent++;
                 if (_hpPendingSend > 0) _hpPendingSend--;
                 if (scoped != null) { scoped.HpSent++; if (scoped.PendingHpSend > 0) scoped.PendingHpSend--; }
+                if (bl != null) { bl.HpSent++; if (bl.PendingHpSend > 0) bl.PendingHpSend--; }
                 Emit("hp_event_sent", CurrentId, CurrentParent, "he=" + he + " ok=1 pendingSend=" + _hpPendingSend + " sentTotal=" + _hpSent +
-                    (scoped != null ? " scope=" + ScopeTag(scoped.Id) + " scopePendingSend=" + scoped.PendingHpSend : ""));
+                    (scoped != null ? " scope=" + ScopeTag(scoped.Id) + " scopePendingSend=" + scoped.PendingHpSend : "") +
+                    (bl != null ? " baseline=" + BaselineTag(bl.Id) + " baselinePendingSend=" + bl.PendingHpSend : ""));
                 if (scoped != null) TryCloseScope(scoped, "hp_sent");
             }
             else
@@ -1208,7 +1380,7 @@ namespace Diceomancer.Coop.Plugin
                 _hpSendFailed++;
                 if (scoped != null) scoped.HpSendFailed++;
                 Emit("hp_send_failed", CurrentId, CurrentParent, "he=" + he + " ok=0 pendingSend=" + _hpPendingSend + " failedTotal=" + _hpSendFailed +
-                    (scoped != null ? " scope=" + ScopeTag(scoped.Id) + " scopePendingSend=" + scoped.PendingHpSend : ""));
+                    tag);
             }
         }
 

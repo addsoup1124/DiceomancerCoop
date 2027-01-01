@@ -42,6 +42,8 @@ namespace Diceomancer.Coop.Plugin
             public string RootKind = "?";        // command | trigger
             public string RootType = "?";
             public string RootDetail = "";
+            /// <summary>r39：三层模型中的"作用域层"标注。Operation=玩家操作；EnemyPhase=敌方意图/行动命令为根的 Scope（暂为标签，生命周期沿用同一诊断条件）。</summary>
+            public string Layer = "Operation";
             public object RootObj;
             public double StartedAt;
             public string Encounter = "?";
@@ -49,6 +51,9 @@ namespace Diceomancer.Coop.Plugin
             public string CloseReason = "-";
             public double ClosedAt;
             public int PendingCommands, PendingTriggers, ActiveWriters, PendingHpSend;
+            /// <summary>r39：仍登记在案的 async void 后代数量（调用开始时登记、完成后释放；&gt;0 时 Scope 不得 close_ready）。</summary>
+            public int PendingAsyncVoids;
+            public int AsyncVoidsTotal;
             public int CommandsTotal, CommandsCompleted, CommandsCancelled, TriggersTotal;
             /// <summary>r38：明确经 CheckIsValid=false 跳过的命令数。</summary>
             public int SkippedInvalid;
@@ -92,6 +97,33 @@ namespace Diceomancer.Coop.Plugin
             public bool Ended;
         }
 
+        // r39：async void 生命周期登记。调用开始时（MoveNext 首段，state == -1）按当时的因果上下文登记所属 Scope；
+        // 后续 MoveNext 恢复继续携带同一 Lease；完成（postfix 看到 <>1__state == -2）或异常（finalizer）时释放。
+        private sealed class AsyncLease
+        {
+            public int Id;
+            public Type SmType;
+            public string SmName = "?";
+            public OpScope Scope;            // 可为 null（调用开始时就无因果上下文 → 其恢复期间写 HP 一律 unscoped）
+            public double StartedAt;
+            public bool Ended;
+            public string EndWhy = "-";
+        }
+
+        // r39：EncounterBaseline 影子上下文（显式进入；目前只有 EnemySync.ApplyScalePayload —— 难度缩放/开战准备）。
+        // 它不是 OperationScope：HP 写入归属 baseline 计数，不计入任何命令/Trigger 的 Scope，也不是 unscoped。
+        private sealed class BaselineScope
+        {
+            public int Id;
+            public string Kind = "?";
+            public string Detail = "";
+            public double StartedAt, EndedAt;
+            public bool Ended;
+            public string EndWhy = "-";
+            public int HpProduced, HpSent, ActiveWriters, PendingHpSend, WritersOpened;
+            public OpScope ParentScope;
+        }
+
         private static int _nextScopeId, _nextTriggerId;
         private static readonly List<OpScope> _liveScopes = new List<OpScope>();
         private static readonly List<OpScope> _closedScopes = new List<OpScope>();
@@ -99,6 +131,15 @@ namespace Diceomancer.Coop.Plugin
         private static readonly Dictionary<object, CmdReg> _cmdRegs = new Dictionary<object, CmdReg>(new RefEq());
         private static readonly List<TrigRec> _triggerStack = new List<TrigRec>();
         private static readonly Dictionary<int, OpScope> _hpEventScope = new Dictionary<int, OpScope>();
+        // r39：async void 状态与 Baseline 状态
+        private static int _nextAsyncId, _nextBaselineId;
+        private static readonly List<AsyncLease> _asyncStack = new List<AsyncLease>();
+        private static readonly Dictionary<Type, List<AsyncLease>> _asyncPendingByType = new Dictionary<Type, List<AsyncLease>>();
+        private static readonly List<BaselineScope> _baselineStack = new List<BaselineScope>();
+        private static readonly Dictionary<int, BaselineScope> _hpEventBaseline = new Dictionary<int, BaselineScope>();
+        private static readonly Dictionary<Type, FieldInfo> _asyncStateFields = new Dictionary<Type, FieldInfo>();
+        // r39：原 async void 方法（调用点）→ 它编译出的状态机类型；调用点前缀据此登记 Lease。
+        private static readonly Dictionary<MethodBase, Type> _asyncCallsiteToSm = new Dictionary<MethodBase, Type>();
         // r38：已终态命令的身份只保留在有上限的墓碑集合里（用于重复入队/重复终态检测），不再把 CmdReg/Scope 留在 _cmdRegs。
         private const int CmdTombstoneMax = 128;
         private static readonly HashSet<object> _cmdTombstones = new HashSet<object>(new RefEq());
@@ -191,7 +232,11 @@ namespace Diceomancer.Coop.Plugin
                 {
                     var m = st.GetFrame(i)?.GetMethod();
                     if (m == null) continue;
-                    var tn = m.DeclaringType != null ? m.DeclaringType.Name : "?";
+                    var dt = m.DeclaringType;
+                    string tn = dt != null ? dt.Name : "?";
+                    // r39：编译器生成的状态机是嵌套类型（<Method>d__N）；带上声明它的类型名，才能看出是哪个类/命令的续体。
+                    if (dt != null && dt.DeclaringType != null && tn.StartsWith("<", StringComparison.Ordinal))
+                        tn = dt.DeclaringType.Name + "/" + tn;
                     if (tn.StartsWith("ResolutionTrace", StringComparison.Ordinal) || tn == "EnemySync" || tn == "Sync"
                         || tn == "GameActionExecutor" || tn == "EnemyHpSetSync" || tn == "DamageEvents") continue;
                     if (sb.Length > 0) sb.Append("<-");
@@ -213,11 +258,26 @@ namespace Diceomancer.Coop.Plugin
         {
             if (string.IsNullOrEmpty(hint)) return "none";
             if (hint.Contains("CoopRuntime.ExecuteControlBody") || hint.Contains("CoopRuntime.ApplyControlOrdered") || hint.Contains("CoopRuntime.OnRemoteControl")) return "remoteControl";
-            if (hint.Contains("PlayerCommandHandler.ExecuteNewSubCommand") || hint.Contains(".ResolveSubCommand")) return "subcommand";
-            if (hint.Contains("PlayerCommandHandler.ExecuteNewCommand")) return "commandExec";
+            if (hint.Contains("<ExecuteNewSubCommand>d__") || hint.Contains(".ResolveSubCommand")) return "subcommand";
+            if (hint.Contains("<ExecuteNewCommand>d__")) return "commandExec";
             if (hint.Contains("UnityEngine.") && (hint.Contains("Update") || hint.Contains("Tick"))) return "unityUpdate";
             if (hint.Contains("TriggerManager.")) return "trigger";
             return "other";
+        }
+
+        /// <summary>r39：已识别的本地命令执行链 = SubCommand 循环 / ExecuteNewCommand 循环 / 当前执行命令自己的 Execute 状态机续体。
+        /// 仅凭 `_executingCommand` 非空不足以归属（other / unityUpdate / none 都不继承）。</summary>
+        private static bool IsIdentifiedCommandChain(string origin, string hint, object exec)
+        {
+            if (string.Equals(origin, "subcommand", StringComparison.Ordinal) || string.Equals(origin, "commandExec", StringComparison.Ordinal)) return true;
+            if (exec == null || string.IsNullOrEmpty(hint)) return false;
+            try
+            {
+                string tn = exec.GetType().Name;
+                // "<CommandX>/<Execute>d__N.MoveNext" 或 "<CommandX>/<SomeAsync>d__N" 的续体
+                return hint.IndexOf(tn + "/<", StringComparison.Ordinal) >= 0;
+            }
+            catch { return false; }
         }
 
         /// <summary>该命令入队时登记的 Scope（没有登记返回 -1；绝不按类型猜测）。</summary>
@@ -261,16 +321,66 @@ namespace Diceomancer.Coop.Plugin
         }
 
         /// <summary>
-        /// HP 事件/writer 的因果上下文：优先当前 Trigger 派发（回调内最具体的因果父）；
-        /// 否则当前正在执行的命令所登记的 Scope —— 但 r38 起先用调用栈核对来源：
-        /// 若调用栈来自我们自己的远端 Control 应用路径（CoopRuntime.ExecuteControlBody），它只是"远端写入的本地应用"，
-        /// 与正在 await 的本地命令没有因果关系，**不归入该命令的 Scope**（返回 null → unscoped_shared_write，origin=remoteControl）。
-        /// 没有已登记上下文也返回 null。origin / stackHint 供日志记录。
+        /// HP 事件/writer 的因果上下文（r38/r39 规则）：
+        ///   0. 显式 EncounterBaseline 上下文（ApplyScalePayload 等开战准备）→ baseline（不是 unscoped，也不进任何 OperationScope）；
+        ///   1. 先取调用栈分类 origin；origin=remoteControl（CoopRuntime.ExecuteControlBody 等）→ 一律 null（哪怕 Trigger 栈非空）；
+        ///   2. 当前 async void 恢复上下文（MoveNext 内）→ 该 async void 启动时登记的 Scope（可为 null → 保持 unscoped）；
+        ///   3. 当前 Trigger 同步派发栈顶 → 其 Scope；
+        ///   4. 正在执行的已登记命令：只有已识别的本地命令执行链（commandExec / subcommand / 当前命令自己的 Execute 状态机续体）
+        ///      才继承其 Scope；other / unityUpdate / none 等未识别来源不继承（返回 null → unscoped_shared_write）。
         /// </summary>
-        private static OpScope CurrentScopeForHp(out string origin, out string stackHint)
+        private static OpScope CurrentScopeForHp(out string origin, out string stackHint, out BaselineScope baseline)
         {
             origin = "none";
             stackHint = "";
+            baseline = null;
+            if (_baselineStack.Count > 0)
+            {
+                baseline = _baselineStack[_baselineStack.Count - 1];
+                origin = "baseline";
+                return null;
+            }
+            try
+            {
+                stackHint = StackHint();
+                origin = ClassifyOrigin(stackHint);
+                // r39：remoteControl 必须在 Trigger / async / 命令归属之前排除（GPT 复审 §2）。
+                if (string.Equals(origin, "remoteControl", StringComparison.Ordinal)) return null;
+                // 2) async void 恢复上下文
+                for (int i = _asyncStack.Count - 1; i >= 0; i--)
+                {
+                    var a = _asyncStack[i];
+                    if (a == null || a.Ended) continue;
+                    origin = "asyncVoid";
+                    return a.Scope;      // 可能为 null：启动时就无上下文 → 保持 unscoped
+                }
+                // 3) Trigger 同步派发
+                for (int i = _triggerStack.Count - 1; i >= 0; i--)
+                {
+                    var t = _triggerStack[i];
+                    if (t != null && t.Scope != null) { origin = "trigger"; return t.Scope; }
+                }
+                // 4) 只有已识别的本地命令执行链才继承执行中命令的 Scope
+                var exec = ExecutingCommand(HandlerInstance());
+                if (exec != null && IsIdentifiedCommandChain(origin, stackHint, exec))
+                {
+                    CmdReg r;
+                    if (_cmdRegs.TryGetValue(exec, out r) && r != null && r.Scope != null) return r.Scope;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>r39：async void 首次 MoveNext 时的启动上下文（调用开始时记录所属 Scope）。</summary>
+        private static OpScope CurrentScopeForAsyncVoidStart(out string origin)
+        {
+            origin = "none";
+            for (int i = _asyncStack.Count - 1; i >= 0; i--)
+            {
+                var a = _asyncStack[i];
+                if (a != null && !a.Ended) { origin = "asyncVoidParent"; return a.Scope; }
+            }
             for (int i = _triggerStack.Count - 1; i >= 0; i--)
             {
                 var t = _triggerStack[i];
@@ -278,22 +388,249 @@ namespace Diceomancer.Coop.Plugin
             }
             try
             {
-                // r38：无论如何先采集来源与调用栈（即使没有正在执行的命令），这样 exec=- 的 unscoped 写入也有来源标签。
-                stackHint = StackHint();
-                origin = ClassifyOrigin(stackHint);
+                string hint = StackHint();
+                string o = ClassifyOrigin(hint);
+                if (string.Equals(o, "remoteControl", StringComparison.Ordinal)) { origin = "remoteControl"; return null; }
                 var exec = ExecutingCommand(HandlerInstance());
                 if (exec != null)
                 {
                     CmdReg r;
-                    if (_cmdRegs.TryGetValue(exec, out r) && r != null && r.Scope != null)
-                    {
-                        if (string.Equals(origin, "remoteControl", StringComparison.Ordinal)) return null;
-                        return r.Scope;
-                    }
+                    if (_cmdRegs.TryGetValue(exec, out r) && r != null && r.Scope != null && IsIdentifiedCommandChain(o, hint, exec))
+                    { origin = "command"; return r.Scope; }
                 }
+                origin = "idle:" + o;
             }
             catch { }
             return null;
+        }
+
+        // ── r39：async void 生命周期登记（MoveNext 首段登记、恢复沿用、完成/异常释放）────────
+
+        private static FieldInfo GetAsyncStateField(Type t)
+        {
+            FieldInfo f;
+            if (_asyncStateFields.TryGetValue(t, out f)) return f;
+            try { f = t.GetField("<>1__state", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance); } catch { f = null; }
+            _asyncStateFields[t] = f;
+            return f;
+        }
+
+        private static int ReadAsyncState(object sm)
+        {
+            try
+            {
+                if (sm == null) return int.MinValue;
+                var f = GetAsyncStateField(sm.GetType());
+                if (f == null) return int.MinValue;
+                return Convert.ToInt32(f.GetValue(sm));
+            }
+            catch { return int.MinValue; }
+        }
+
+        private static string DescribeAsyncSm(Type t)
+        {
+            try
+            {
+                if (t == null) return "?";
+                return t.DeclaringType != null ? t.DeclaringType.Name + "/" + t.Name : t.Name;
+            }
+            catch { return t != null ? t.Name : "?"; }
+        }
+
+        private static AsyncLease FindPendingAsyncLease(Type t)
+        {
+            List<AsyncLease> list;
+            if (!_asyncPendingByType.TryGetValue(t, out list)) return null;
+            // r39 方案 B：取最近登记、尚未结束的 Lease（嵌套同步启动时内层最新；单并发时唯一）。
+            for (int i = list.Count - 1; i >= 0; i--) if (list[i] != null && !list[i].Ended) return list[i];
+            return null;
+        }
+
+        private static AsyncLease CreateAsyncLease(object sm)
+        {
+            return CreateAsyncLeaseForType(sm.GetType());
+        }
+
+        private static AsyncLease CreateAsyncLeaseForType(Type t)
+        {
+            string origin;
+            OpScope scope = CurrentScopeForAsyncVoidStart(out origin);
+            var lease = new AsyncLease
+            {
+                Id = ++_nextAsyncId, SmType = t, SmName = DescribeAsyncSm(t), Scope = scope, StartedAt = CoopClock.Seconds
+            };
+            List<AsyncLease> list;
+            if (!_asyncPendingByType.TryGetValue(t, out list)) { list = new List<AsyncLease>(); _asyncPendingByType[t] = list; }
+            list.Add(lease);
+            if (scope != null) { scope.PendingAsyncVoids++; scope.AsyncVoidsTotal++; }
+            Emit("async_void_begin", -1, -1,
+                "av=#A" + lease.Id + " sm=" + lease.SmName + " scope=" + (scope != null ? ScopeTag(scope.Id) : "unscoped") +
+                " startOrigin=" + origin + " scopePendingAsync=" + (scope != null ? scope.PendingAsyncVoids : 0) +
+                " exec=" + DescribeCommand(ExecutingCommand(HandlerInstance())) + " pendingSameType=" + list.Count +
+                " (async void 调用点登记；SetResult/SetException 时释放)");
+            return lease;
+        }
+
+        private static void CloseAsyncLease(AsyncLease lease, string why)
+        {
+            if (lease == null || lease.Ended) return;
+            lease.Ended = true;
+            lease.EndWhy = why;
+            List<AsyncLease> list;
+            if (_asyncPendingByType.TryGetValue(lease.SmType, out list))
+            {
+                list.Remove(lease);
+                if (list.Count == 0) _asyncPendingByType.Remove(lease.SmType);
+            }
+            OpScope s = lease.Scope;
+            if (s != null)
+            {
+                if (s.PendingAsyncVoids > 0) s.PendingAsyncVoids--;
+                Emit("async_void_end", -1, -1,
+                    "av=#A" + lease.Id + " sm=" + lease.SmName + " scope=" + ScopeTag(s.Id) + " why=" + why +
+                    " dur=" + (CoopClock.Seconds - lease.StartedAt).ToString("0.000") +
+                    " scopePendingAsync=" + s.PendingAsyncVoids + " scopeClosed=" + (s.Closed ? "1" : "0"));
+                TryCloseScope(s, "async_void_end:" + why);
+            }
+            else
+            {
+                Emit("async_void_end", -1, -1,
+                    "av=#A" + lease.Id + " sm=" + lease.SmName + " scope=unscoped why=" + why +
+                    " dur=" + (CoopClock.Seconds - lease.StartedAt).ToString("0.000"));
+            }
+        }
+
+        // 挂在所有 async void 状态机的 MoveNext 上（PlayerCommandHandler 的命令驱动循环除外）。
+        // r39：值类型状态机的 MoveNext 只能用"类型级"前后缀（不注入 __instance，否则 HarmonyX 报 IL Compile Error）。
+        // Lease 在 async void 调用点（原方法前缀）登记；MoveNext 这里只负责把该类型当前待完成的 Lease 压栈/弹栈。
+        private static void AsyncVoidMoveNextPrefix(MethodBase __originalMethod)
+        {
+            if (!_enabled || __originalMethod == null) return;
+            try
+            {
+                Type t = __originalMethod.DeclaringType;
+                if (t == null) return;
+                AsyncLease lease = FindPendingAsyncLease(t);
+                if (lease == null) return;       // 没有登记（调用点未补丁/已结束）：不压栈，postfix 也不会弹
+                _asyncStack.Add(lease);
+            }
+            catch (Exception ex) { Emit("async_void_error", -1, -1, "phase=moveNextPrefix " + ex.Message); }
+        }
+
+        private static void AsyncVoidMoveNextPostfix(MethodBase __originalMethod)
+        {
+            if (!_enabled || __originalMethod == null) return;
+            try
+            {
+                if (_asyncStack.Count == 0) return;
+                Type t = __originalMethod.DeclaringType;
+                var top = _asyncStack[_asyncStack.Count - 1];
+                if (top != null && t != null && top.SmType == t) _asyncStack.RemoveAt(_asyncStack.Count - 1);
+            }
+            catch (Exception ex) { Emit("async_void_error", -1, -1, "phase=moveNextPostfix " + ex.Message); }
+        }
+
+        // async void 调用点（原方法）前缀：此时处于调用者的同步上下文中 → 登记 Lease（所属 Scope = 调用者当前因果上下文）。
+        private static void AsyncVoidCallsitePrefix(MethodBase __originalMethod)
+        {
+            if (!_enabled || __originalMethod == null) return;
+            try
+            {
+                Type sm;
+                if (__originalMethod == null || !_asyncCallsiteToSm.TryGetValue(__originalMethod, out sm) || sm == null) return;
+                CreateAsyncLeaseForType(sm);
+            }
+            catch (Exception ex) { Emit("async_void_error", -1, -1, "phase=callsitePrefix " + ex.Message); }
+        }
+
+        // AsyncVoidMethodBuilder.SetResult / SetException 前缀：async void 完成/异常时收尾栈顶 Lease。
+        private static void AsyncVoidSetResultPrefix(MethodBase __originalMethod)
+        {
+            if (!_enabled || _asyncStack.Count == 0) return;
+            try { CloseTopAsyncLeaseFromBuilder("completed"); }
+            catch (Exception ex) { Emit("async_void_error", -1, -1, "phase=setResult " + ex.Message); }
+        }
+
+        private static void AsyncVoidSetExceptionPrefix(MethodBase __originalMethod)
+        {
+            if (!_enabled || _asyncStack.Count == 0) return;
+            try { CloseTopAsyncLeaseFromBuilder("exception"); }
+            catch (Exception ex) { Emit("async_void_error", -1, -1, "phase=setException " + ex.Message); }
+        }
+
+        private static void CloseTopAsyncLeaseFromBuilder(string why)
+        {
+            if (_asyncStack.Count == 0) return;
+            var top = _asyncStack[_asyncStack.Count - 1];
+            if (top == null || top.Ended) return;
+            // 只有调用栈里确实出现这个状态机的 MoveNext 时才收尾：避免"未登记的 async void 完成"把外层 Lease 误关。
+            string hint = StackHint();
+            string shortName = top.SmType != null ? top.SmType.Name : "";
+            if (shortName.Length == 0 || hint.IndexOf(shortName, StringComparison.Ordinal) < 0) return;
+            CloseAsyncLease(top, why);
+        }
+
+
+        // ── r39：EncounterBaseline 影子上下文（显式进入；目前只有难度缩放 ApplyScalePayload）────
+
+        private static string BaselineTag(int id) { return id < 0 ? "-" : "#B" + id; }
+
+        internal static int NoteBaselineBegin(string kind, string detail)
+        {
+            if (!_enabled) return 0;
+            try
+            {
+                var b = new BaselineScope { Id = ++_nextBaselineId, Kind = kind ?? "?", Detail = detail ?? "", StartedAt = CoopClock.Seconds };
+                _baselineStack.Add(b);
+                Emit("baseline_begin", -1, -1,
+                    "baseline=" + BaselineTag(b.Id) + " kind=" + b.Kind + " " + b.Detail + " enc=" + _encounterLabel +
+                    " depth=" + _baselineStack.Count + " exec=" + DescribeCommand(ExecutingCommand(HandlerInstance())) +
+                    " origin=" + ClassifyOrigin(StackHint()) + " note=显式进入 EncounterBaseline 影子上下文（不是 OperationScope）");
+                return b.Id;
+            }
+            catch { return 0; }
+        }
+
+        internal static void NoteBaselineEnd(int baselineId, string why)
+        {
+            if (!_enabled || baselineId <= 0) return;
+            try
+            {
+                int idx = -1;
+                for (int i = _baselineStack.Count - 1; i >= 0; i--) if (_baselineStack[i].Id == baselineId) { idx = i; break; }
+                if (idx < 0) { Emit("baseline_end_unmatched", -1, -1, "baseline=" + BaselineTag(baselineId) + " (不在 baseline 栈中)"); return; }
+                while (_baselineStack.Count - 1 > idx)
+                {
+                    var inner = _baselineStack[_baselineStack.Count - 1];
+                    _baselineStack.RemoveAt(_baselineStack.Count - 1);
+                    Emit("baseline_end_out_of_order", -1, -1, "baseline=" + BaselineTag(inner.Id) + " kind=" + inner.Kind + " (内层未结束，按异常收尾)");
+                }
+                var b = _baselineStack[idx];
+                _baselineStack.RemoveAt(idx);
+                b.Ended = true;
+                b.EndWhy = why ?? "?";
+                b.EndedAt = CoopClock.Seconds;
+                Emit("baseline_end", -1, -1,
+                    "baseline=" + BaselineTag(b.Id) + " kind=" + b.Kind + " " + b.Detail + " dur=" + (b.EndedAt - b.StartedAt).ToString("0.000") +
+                    " hpProduced=" + b.HpProduced + " hpSent=" + b.HpSent + " writersOpened=" + b.WritersOpened +
+                    " activeWriters=" + b.ActiveWriters + " pendingHpSend=" + b.PendingHpSend + " why=" + b.EndWhy);
+                if (b.ActiveWriters > 0 || b.PendingHpSend > 0)
+                    Emit("baseline_close_blocked", -1, -1,
+                        "baseline=" + BaselineTag(b.Id) + " reason=" + (b.ActiveWriters > 0 ? "activeWriters" : "pendingHpSend") +
+                        " activeWriters=" + b.ActiveWriters + " pendingHpSend=" + b.PendingHpSend + " (Baseline 结束时仍有未完成写入)");
+            }
+            catch { }
+        }
+
+        private static string LayerOfRoot(string rootKind, string rootType)
+        {
+            if (string.Equals(rootKind, "command", StringComparison.Ordinal))
+            {
+                if (string.Equals(rootType, "CommandIntentionFulfill", StringComparison.Ordinal)
+                    || string.Equals(rootType, "CommandIntentionTriggered", StringComparison.Ordinal)
+                    || string.Equals(rootType, "CommandEnemyDeath", StringComparison.Ordinal)) return "EnemyPhase";
+            }
+            return "Operation";
         }
 
         // ── Scope 生命周期（影子；不改变游戏行为）──────────────────────
@@ -306,28 +643,43 @@ namespace Diceomancer.Coop.Plugin
                 RootKind = rootKind,
                 RootType = rootType,
                 RootDetail = rootKind == "command" ? DescribeCommand(rootObj) : (rootType ?? "?"),
+                Layer = LayerOfRoot(rootKind, rootType),
                 RootObj = rootObj,
                 StartedAt = CoopClock.Seconds,
                 Encounter = _encounterLabel
             };
             _liveScopes.Add(s);
             Emit("scope_begin", -1, -1,
-                "scope=" + ScopeTag(s.Id) + " rootKind=" + s.RootKind + " root=" + s.RootType + " rootDetail=" + s.RootDetail +
+                "scope=" + ScopeTag(s.Id) + " layer=" + s.Layer + " rootKind=" + s.RootKind + " root=" + s.RootType + " rootDetail=" + s.RootDetail +
                 " why=" + why + " enc=" + s.Encounter + " openScopes=" + _liveScopes.Count);
             return s;
         }
 
         /// <summary>
-        /// 影子 CloseReady（r38）：RootCompleted && PendingCommands==0 && PendingTriggers==0 && ActiveWriters==0
-        /// && PendingHpSend==0 && UnknownTerminals==0。
-        /// r38 新增 UnknownTerminals 门：出现"队列里消失但原因无法确认"的命令终态时，Scope 不报 close_ready（fail-closed、只诊断）。
+        /// 影子 CloseReady（r39）：RootCompleted && PendingCommands==0 && PendingTriggers==0 && PendingAsyncVoids==0
+        /// && ActiveWriters==0 && PendingHpSend==0 && UnknownTerminals==0。
+        /// r38 新增 UnknownTerminals 门；r39 新增 PendingAsyncVoids 门（async void 后代未结束不得关闭）。
         /// </summary>
         private static void TryCloseScope(OpScope s, string why)
         {
             if (s == null || s.Closed) return;
 
-            bool structuralReady = s.RootCompleted && s.PendingCommands <= 0 && s.PendingTriggers <= 0 && s.ActiveWriters <= 0;
-            if (!structuralReady) return;
+            bool structuralReady = s.RootCompleted && s.PendingCommands <= 0 && s.PendingTriggers <= 0 && s.ActiveWriters <= 0 && s.PendingAsyncVoids <= 0;
+            if (!structuralReady)
+            {
+                if (s.RootCompleted && s.PendingCommands <= 0 && s.PendingTriggers <= 0 && s.ActiveWriters <= 0 && s.PendingAsyncVoids > 0)
+                {
+                    string akey = "pendingAsyncVoids=" + s.PendingAsyncVoids;
+                    if (s.CloseBlockedReason != akey)
+                    {
+                        s.CloseBlockedReason = akey;
+                        Emit("scope_close_blocked", -1, -1,
+                            "scope=" + ScopeTag(s.Id) + " root=" + s.RootType + " reason=pendingAsyncVoid pendingAsyncVoids=" + s.PendingAsyncVoids +
+                            " why=" + why + " (等待 async void 后代完成；不按时间放行)");
+                    }
+                }
+                return;
+            }
 
             if (s.UnknownTerminals > 0)
             {
@@ -364,12 +716,12 @@ namespace Diceomancer.Coop.Plugin
             if (_closedScopes.Count >= ClosedScopeHistoryMax) _closedScopes.RemoveAt(0);
             _closedScopes.Add(s);
             Emit("scope_close_ready", -1, -1,
-                "scope=" + ScopeTag(s.Id) + " rootKind=" + s.RootKind + " root=" + s.RootType + " rootDetail=" + s.RootDetail +
+                "scope=" + ScopeTag(s.Id) + " layer=" + s.Layer + " rootKind=" + s.RootKind + " root=" + s.RootType + " rootDetail=" + s.RootDetail +
                 " dur=" + (s.ClosedAt - s.StartedAt).ToString("0.000") +
-                " RootOperationCompleted=1 PendingCausalCommands=0 PendingTriggerWork=0 ActiveHpWriters=0 PendingHpSend=0 UnknownTerminals=0" +
+                " RootOperationCompleted=1 PendingCausalCommands=0 PendingTriggerWork=0 PendingAsyncVoids=0 ActiveHpWriters=0 PendingHpSend=0 UnknownTerminals=0" +
                 " cmds=" + s.CommandsTotal + " cmdsCompleted=" + s.CommandsCompleted + " cmdsCancelled=" + s.CommandsCancelled +
                 " cmdsSkippedInvalid=" + s.SkippedInvalid + " cmdsUnknown=" + s.UnknownTerminals +
-                " triggers=" + s.TriggersTotal + " hpProduced=" + s.HpProduced + " hpSent=" + s.HpSent +
+                " triggers=" + s.TriggersTotal + " asyncVoids=" + s.AsyncVoidsTotal + " hpProduced=" + s.HpProduced + " hpSent=" + s.HpSent +
                 " hpAfterFrameClose=" + s.HpAfterFrameClose + " hpSendFailed=" + s.HpSendFailed +
                 " enc=" + s.Encounter + " why=" + why + " liveScopes=" + _liveScopes.Count + " " + MapStats(s.ClosedAt));
         }
@@ -429,6 +781,14 @@ namespace Diceomancer.Coop.Plugin
                     parentKind = "trigger";
                     parentTrigger = top.Id;
                     top.CmdsServed++;
+                }
+                else if (!forceRoot && _asyncStack.Count > 0)
+                {
+                    // r39：在 async void 续体里入队的命令：继承该 async void 启动时登记的 Scope（即使当前另有命令在执行）；
+                    // 若该 async void 启动时就无上下文（Scope==null），则开新根（不猜测给执行中的命令）。
+                    var ale = _asyncStack[_asyncStack.Count - 1];
+                    if (ale != null && ale.Scope != null) { scope = ale.Scope; parentKind = "asyncVoid"; }
+                    else { scope = NewScope("command", type, cmd, "root_in_unscoped_asyncVoid"); parentKind = "root"; }
                 }
                 else if (!forceRoot && parentReg != null && parentReg.Scope != null)
                 {
@@ -495,6 +855,13 @@ namespace Diceomancer.Coop.Plugin
                     scope = top.Scope;
                     parentKind = "trigger";
                     parentTrigger = top.Id;
+                }
+                else if (_asyncStack.Count > 0)
+                {
+                    // r39：async void 续体里派发的 Trigger 继承该 async void 的 Scope（优先于全局 _executingCommand）。
+                    var ale = _asyncStack[_asyncStack.Count - 1];
+                    if (ale != null && ale.Scope != null) { scope = ale.Scope; parentKind = "asyncVoid"; }
+                    else { scope = NewScope("trigger", name, trig, "trigger_root_in_unscoped_asyncVoid"); parentKind = "root"; isRoot = true; }
                 }
                 else if (execReg != null && execReg.Scope != null)
                 {
@@ -806,7 +1173,8 @@ namespace Diceomancer.Coop.Plugin
                         Emit("scope_stale_warning", -1, -1,
                             "scope=" + ScopeTag(s.Id) + " root=" + s.RootType + " age=" + age.ToString("0.000") +
                             " pendingCmds=" + s.PendingCommands + " pendingTrig=" + s.PendingTriggers + " writers=" + s.ActiveWriters +
-                            " pendingSend=" + s.PendingHpSend + " unknown=" + s.UnknownTerminals + " (仍保留：不删除、不关闭)");
+                            " pendingSend=" + s.PendingHpSend + " pendingAsync=" + s.PendingAsyncVoids +
+                            " unknown=" + s.UnknownTerminals + " (仍保留：不删除、不关闭)");
                     }
                 }
             }
@@ -814,9 +1182,22 @@ namespace Diceomancer.Coop.Plugin
             return "maps cmdRegs=" + _cmdRegs.Count + " cmdTombs=" + _cmdTombstones.Count +
                    " finishMap=" + _finishToFrame.Count + " resolveMap=" + _resolveToFrame.Count +
                    " finishTombs=" + _finishTombs.Count + " resolveTombs=" + _resolveTombs.Count +
-                   " trigStack=" + _triggerStack.Count + " writers=" + _writers.Count + " hpScopes=" + _hpEventScope.Count +
+                   " trigStack=" + _triggerStack.Count + " asyncStack=" + _asyncStack.Count + " asyncLeases=" + CountAsyncLeases() +
+                   " baselineStack=" + _baselineStack.Count + " writers=" + _writers.Count + " hpScopes=" + _hpEventScope.Count +
+                   " hpBaselines=" + _hpEventBaseline.Count +
                    " liveScopes=" + _liveScopes.Count + " closedScopes=" + _closedScopes.Count + " openFrames=" + _open.Count +
                    " closedFrames=" + _closedSummaries.Count + " staleScopes=" + stale;
+        }
+
+        private static int CountAsyncLeases()
+        {
+            try
+            {
+                int n = 0;
+                foreach (var kv in _asyncPendingByType) if (kv.Value != null) n += kv.Value.Count;
+                return n;
+            }
+            catch { return -1; }
         }
     }
 }

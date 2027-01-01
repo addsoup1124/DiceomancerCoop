@@ -1,15 +1,33 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 38 + diagnostic ResolutionTrace; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 39 + diagnostic ResolutionTrace; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   63a8909c2607bf7018343fb76e037d8b55e73f6a945d4e7801349d50e45d8a1a
+DiceomancerCoop.dll   86382998d522f92c6eae9cf90aa490e98af07f6a11b17b066f20397e433d2ea9
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 79/79 tests pass.
-- Round 38 diagnostic build (63A8909C, 896,000 B, not packaged in the full zip): ResolutionTrace r38 —
+- Round 39 diagnostic build (86382998, 908,288 B, 163 hooks, not packaged in the full zip): ResolutionTrace r39 —
+  origin classification now runs before any inheritance (remoteControl excluded before trigger/async/command); only
+  identified local command chains (subcommand / commandExec / executing command's own <Execute> state machine) inherit the
+  command scope; other / unityUpdate no longer do.
+  async void lifecycle leases: 34 async-void state machines (value-type MoveNext patched type-level — HarmonyX reports
+  IL Compile Error with __instance injection; callsite prefix registers the lease, MoveNext pushes/pops it, and
+  AsyncVoidMethodBuilder.SetResult/SetException prefixes close it). Scope close now requires PendingAsyncVoids == 0.
+  EncounterBaseline shadow context (BaselineScope #B…), explicitly entered only in EnemySync.ApplyScalePayload; difficulty
+  scaling HP writes are attributed to baseline (not OperationScope and not unscoped). Layer label Operation/EnemyPhase.
+  Final LAN run 2027-01-02 03:31–03:36 (4 wins each side): A scope_begin/close 189/186, B 247/244; only the 3 menu
+  unknown scopes remain open (fail-closed as in r38); async_void begin/end A 190/190, B 171/170; pendingAsyncVoid blocked
+  and then released scopes (A #S10 CommandGainGeneratedRelic blocked 0.286 s by RelicManager/<AddTriggeredRelicToPlayerVisual>;
+  B #S89 CommandEndTurn dur 5.672 s); B had 5 difficulty baselines #B1..#B5 with 21 HP events all attributed to baseline;
+  unscoped now only origin=asyncVoid (A9/B10, e.g. SubmitChangeRNumber lease scope=unscoped) and origin=other (A4/B2,
+  Damage async UniTask continuations) — no longer guessed to _executingCommand; remoteControl unscoped = 0.
+  Trace only, no sync behavior change (only two diagnostic calls added in ApplyScalePayload). Not covered:
+  Running-at-cleanup, counterspell, GameOver cleanup, nested frames, Spawn/AutoPlay, relic grandchild triggers,
+  EnemyPhaseScope lifecycle (label only), UniTask async-chain causality. See docs/RESOLUTION-TRACE-FINDINGS.md.
+- Round 38 diagnostic build (63A8909C, 896,000 B, superseded by r39): ResolutionTrace r38 —
   async causality: HP writers whose stack is CoopRuntime.ExecuteControlBody (remote Control apply) are no longer attributed
   to the executing local command's scope (origin=remoteControl → unscoped_shared_write); writer origin/stack recorded.
   Trigger stack identity check (ReferenceEquals) + AddTrigger Harmony finalizer for exception paths.

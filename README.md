@@ -3,7 +3,7 @@
 非官方《Diceomancer》联机协作 + 自动玩家 mod 的源码仓库（仅供审阅/开发）。
 与 UltraPiggyStudio 无关；仓库**不包含**任何游戏本体文件、反编译源码、游戏 DLL 或本地化资源，也不包含运行日志/存档/配置。
 
-当前快照：2027-01-02，0.4.6.36，插件源码对应**诊断构建** `63A8909C…`（r38，896,000 B，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），79 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§27 和 `docs/RESOLUTION-TRACE-FINDINGS.md`（r38：确认远端 Control 应用在本地命令 await 期间会被旧 `_executingCommand` 归属误收，已按 `origin=remoteControl` 排除并标 `unscoped_shared_write`；unscoped 写者定位为 `EnemySync.ApplyScalePayload` 难度缩放写血触发的二次 HP 设值广播，属 Encounter 开战准备；终态三分类与诊断映射有界化）。
+当前快照：2027-01-02，0.4.6.36，插件源码对应**诊断构建** `86382998…`（r39，908,288 B，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），79 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§28 和 `docs/RESOLUTION-TRACE-FINDINGS.md`（r39：origin 分类提前、`other`/`unityUpdate` 不再继承执行中命令；async void 显式 Lease 与 `PendingAsyncVoids` 关帧门；`ApplyScalePayload` 的 EncounterBaseline 影子边界；三层模型标签）。
 完整历史与最新实测状态见 [`docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`](docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md)（重点读 §18–§23），**给外部审阅者的一页摘要见 [`docs/REVIEW-BRIEF.md`](docs/REVIEW-BRIEF.md)**。
 
 ## 目录

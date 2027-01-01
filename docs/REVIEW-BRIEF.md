@@ -1,7 +1,7 @@
 # REVIEW BRIEF — DiceomancerCoop 0.4.6.36（2026-12-31 快照）
 
 给外部审阅者（GPT）的一页版。完整历史在 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`，重点 §18–§23。
-源码对应：插件**诊断构建** `63A8909C…`（r38，896,000 B，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；79 tests passed。r32–r38 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，第二轮/第三轮架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§27。r38 实测确认：远端 Control 应用在本地命令等待期间会写 HP，旧 `_executingCommand` 归属会误收，已按 `origin=remoteControl` 排除；`unscoped_shared_write` 定位到 `EnemySync.ApplyScalePayload`（难度缩放，属 EncounterBaseline 而非出牌触发链）；终态三分类/未知终态 fail-closed/诊断映射有界化已落地。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
+源码对应：插件**诊断构建** `86382998…`（r39，908,288 B，163 个挂点，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；79 tests passed。r32–r39 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，第二轮/第三轮架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§28。r39 已落地：origin 分类先于 Trigger/async/命令继承（`other`/`unityUpdate` 不继承）；34 个 async void 的 Lease 生命周期与 `PendingAsyncVoids` 关帧门（A#S10、B#S89 实证）；`ApplyScalePayload` 的 EncounterBaseline 影子边界（B 5 轮难度包 HP 写入归 baseline，不再 unscoped/进 Scope）；三层标签（Operation/EnemyPhase/Baseline）。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
 
 ## 1. 系统模型（务必先理解）
 
