@@ -1,7 +1,7 @@
 # REVIEW BRIEF — DiceomancerCoop 0.4.6.36（2026-12-31 快照）
 
 给外部审阅者（GPT）的一页版。完整历史在 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`，重点 §18–§23。
-源码对应：插件**诊断构建** `6B8EE68B…`（r37，886,272 B，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；79 tests passed。r32–r37 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，第二轮/第三轮架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§26。r37 已建立 OperationScope 影子追踪：出牌 Scope 下的 `CommandTriggeredRelic`（含 Finish 之后的 HP 事件）按入队/派发身份归属原 Scope；无法证明上下文的新战斗初始化 HP 写入记 `unscoped_shared_write`。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
+源码对应：插件**诊断构建** `63A8909C…`（r38，896,000 B，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；79 tests passed。r32–r38 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，第二轮/第三轮架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§27。r38 实测确认：远端 Control 应用在本地命令等待期间会写 HP，旧 `_executingCommand` 归属会误收，已按 `origin=remoteControl` 排除；`unscoped_shared_write` 定位到 `EnemySync.ApplyScalePayload`（难度缩放，属 EncounterBaseline 而非出牌触发链）；终态三分类/未知终态 fail-closed/诊断映射有界化已落地。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
 
 ## 1. 系统模型（务必先理解）
 

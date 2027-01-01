@@ -412,3 +412,110 @@ OperationScope #S44  (root=CommandCastCard(Strike), enc=5004#2)
 - **OperationScope 影子追踪可行**：对象身份 + 入队/派发上下文把"Finish 后遗物 HP 事件"完整地归回原出牌 Scope（14 个 B 端 Scope 实证，含 `#S44` 全链），`Finish` 只关 Frame、Scope 直到所有后代命令/Trigger/writer/pendingSend 清零才关闭。
 - **`unscoped_shared_write` 机制按预期工作**：新战斗初始化的 4 条 HP 写入没有被按时间归到上一张牌。
 - **仍不冻结协议边界、不做正式 ResolutionGroup/Ticket**：Scope 的关闭条件目前只是诊断；unscoped 写入说明还存在不属于任何命令/Trigger 的共享写者，需要先定位并入模；远端 ACK 仍属之后的 Commit ACK 屏障。下一步 r38：优先用带调用栈的 unscoped 证据定位"命令外初始化写"的生产者，再决定它归入 Encounter 基线/初始化还是新的操作 Scope；随后补 Running-at-cleanup、反制、GameOver、嵌套与遗物孙命令样本。
+
+---
+
+# 第六次诊断（r38，2027-01-02 00:10–00:27）：异步因果边界、显式终态分类、诊断映射生命周期
+
+**目的**：按 GPT 对 r37 的复审，验证并修正四件事：A) `_executingCommand` 作为全局执行上下文，在命令 await 期间是否会把无关异步回调的 HP 写入误归入该命令的 Scope；B) Trigger 栈结束的身份核对与异常收尾；C) `InferRemovedCommands` 的终态分类（明确跳过 / 清队确认丢弃 / 其它未知移除）；D) 诊断对象映射长期持有。并定位 `unscoped_shared_write` 的生产者。仍只做诊断，不改同步、不申请 Ticket、不做正式 ResolutionGroup。
+**最终构建**：插件 `63A8909C2607BF7018343FB76E037D8B55E73F6A945D4E7801349D50E45D8A1A`（896,000 B；**59 个挂点** = 18 个固定挂点 + 41 个 `ICommand.CheckIsValid` 覆写 Postfix）；Core `FB98BE83…` 未变；79 tests passed。
+**四轮运行（2 人 LAN 双开，`DICE_COOP_RESOLUTION_TRACE=1`；SAVE_TAG 见下）**：
+- **r38a** `A01DBF54…`（894,464 B；已有墓碑、CheckIsValid 记录、Finalizer、映射统计，尚无 remoteControl 排除）：插件 00:10:49–00:15:56，A/B 各 3 场胜利。归档 `build/incoming/fullauto-0.4.6.36-20270102-0010-r38-first/`（`A-host.log` 1,937,973 B SHA `DA6FD6ED…`；`B-client.log` 2,400,316 B SHA `622D4E79…`）。
+- **r38b** `24B5C69E…`（895,488 B；加入调用栈来源分类与 `origin=remoteControl` 排除）：00:16:17–00:20:17，A/B 各 3 场胜利。归档 `...-20270102-0016-r38-final/`（A 1,540,261 B SHA `454E4813…`；B 2,036,287 B SHA `6EBF95BA…`）。
+- **r38c** `C8CFF54E…`（896,000 B；只把 `completed_late` 归入 CommandsCompleted 统计）：00:21:45–00:24，各 3 场胜利。归档 `...-20270102-0021-r38-verify/`（A 1,027,299 B；B 1,096,408 B）。
+- **r38d（最终构建）** `63A8909C…`（896,000 B；`exec=null` 时也采集来源/调用栈）：00:24:56–00:27:21，各 3 场胜利。归档 `...-20270102-0024-r38-final/`（`A-host.log` 869,312 B SHA `81AD2091…`；`B-client.log` 953,824 B SHA `A69D8076…`）。
+**环境**：`DICE_COOP_AUTO=force`、`DICE_COOP_AUTOSTART=1`、`DICE_COOP_AUTOLINK=1`、`DICE_COOP_AUTO_TRAVEL_CLIENT=1`、`DICE_COOP_PLAY=2`、`DICE_COOP_ALLOW_DIRECT=1`、`DICE_COOP_RESOLUTION_TRACE=1`；r38a=`R38A/R38B`、r38b=`R38C/R38D`、r38c=`R38E/R38F`、r38d=`R38G/R38H`。A 跑前临时 LAN、跑完已还原 Steam/GameAppId；均正常关闭、无残留进程。**主证据为 r38b（remoteControl 误归/排除、unscoped 定位）与 r38d（最终构建复核）。**
+
+## r38 实现（只诊断）
+
+- **A. 异步因果边界**（`ResolutionTrace.Scope.cs` 的 `CurrentScopeForHp(out origin, out stackHint)`、`ClassifyOrigin`、`StackHint`）：
+  - 归属优先级不变：当前 Trigger 栈顶的 Scope → 否则正在执行且已登记命令的 Scope → 否则无 Scope（unscoped）。
+  - r38 在采用"执行中命令"之前，先取调用栈并分类 `origin`：`remoteControl`（栈含 `CoopRuntime.ExecuteControlBody / ApplyControlOrdered / OnRemoteControl`）、`subcommand`（`PlayerCommandHandler.ExecuteNewSubCommand` / `ResolveSubCommand`）、`commandExec`、`unityUpdate`、`trigger`、`other`、`none`。
+  - **`origin=remoteControl` 时不再返回执行中命令的 Scope**（返回 null）→ 该 HP 写入记为 `unscoped_shared_write ... origin=remoteControl note=remote_control_apply_during_local_command(非本地命令因果)`。即：远端 Control 消息的本地应用只是"远端写入的本地落地"，与正在 await 的本地命令没有因果关系。
+  - `hp_writer_open` 在无 Trigger 上下文时附 `origin=… viaExec=… stack=…`；`unscoped_shared_write` 附 `origin` 与 `stack`；`hp_event_produced` 附 `origin`。StackHint 深度 6→10 帧（跳过 ResolutionTrace/EnemySync/Sync/GameActionExecutor/EnemyHpSetSync/DamageEvents 自身帧）。
+- **B. Trigger 栈身份核对 + 异常收尾**（`ResolutionTrace.Scope.cs` 的 `OnTriggerBegin/OnTriggerEnd/OnTriggerAborted/AbandonTrigger`，`ResolutionTrace.cs` 的 `TriggerFinalizer`）：
+  - `TrigRec.Trigger` 保存 Trigger 对象引用；`OnTriggerEnd(trig)` 在栈中查找 `ReferenceEquals(Trigger, trig)` 的记录，**不再盲弹栈顶**。找不到 → `trigger_end_unknown`（不弹任何记录）；不在栈顶 → 把压在其上的孤立记录按异常收尾（`trigger_abandoned reason=out_of_order_end_of_other_trigger`）并记 `trigger_end_out_of_order`；已收尾 → `trigger_end_duplicate`。
+  - `AddTrigger` 的 Harmony patch 增加 **Finalizer**（固定挂点 +1）：回调抛异常时 Postfix 不会执行，Finalizer 记 `trigger_dispatch_exception`，`OnTriggerAborted` 收尾该 Trigger 及其上记录并释放 `PendingTriggers`（不吞异常，原样返回）。
+- **C. 显式终态分类**（`ResolutionTrace.cs` Install 的通用 CheckIsValid Postfix，见 `AnyCheckValidPostfix`；`ResolutionTrace.Scope.cs` 的 `InferRemovedCommands` / `OnCleanupScopes` / `TryCloseScope`）：
+  - Install 时对游戏中**所有实现 `ICommand` 的具体类型**中"声明了 `CheckIsValid` 覆写"的方法挂 Postfix（本次 41 个），每次 CheckIsValid 记录 `_lastCheckCommand = __instance`、`_lastCheckResult = __result`、时间；`CommandResolveCard` 由已有的 `CheckValidPostfix` 同样记录；`LogManager.AddLogByCommandEnd(isStart=true)` 时清除，避免旧记录被误用。
+  - `CommandFinished` 无 Log 身份时：`InferRemovedCommands` 列出"已不在 CommandQueue 且非 `_executingCommand`"的登记命令——
+    * 仅"与 `_lastCheckCommand` 同一对象且 `_lastCheckResult == false`"→ **`skipped_invalid`**（明确由 CheckIsValid=false 跳过）；
+    * 其余 → **`unknown_removal`**（未知终态，不是正常跳过），`Scope.UnknownTerminals++`。
+  - 清队 `OnCleanupScopes(handler, attempt)` 用 `CleanupPrefix` 新增的 `QueueSnapshot`（清队前完整队列成员）：Prefix 时在队列、清队后已不在且非执行中 → **`cleanup_dropped`**；清队前就不在队列 → **`unknown_removal`**。
+  - `OnCommandTerminal` 分别计数：`CommandsCompleted`（`completed` 与 `completed_late`）、`SkippedInvalid`、`CommandsCancelled`（`cleanup_dropped` 等已确认取消）、`UnknownTerminals`。
+  - `TryCloseScope` 的关闭条件增加 **`UnknownTerminals == 0`**（fail-closed）：否则 `scope_close_blocked reason=unknownTerminal`，不报 close_ready；`PendingHpSend>0` 的严格阻塞保持（`scope_close_blocked reason=pendingHpSend`，不按时间放行）。
+- **D. 诊断对象映射生命周期**（`ResolutionTrace.cs` 的墓碑/摘要、`ResolutionTrace.Scope.cs` 的清理与统计）：
+  - `_cmdRegs`：命令一旦终态立即 `Remove`，转入有上限 **128** 的 `_cmdTombstones`（HashSet+Queue FIFO 淘汰；只用于重复入队/重复终态识别）；同一命令对象重新入队时先移出墓碑再重新登记。
+  - 帧关闭时 `RetireFrameIdentities` 把 Finish/Resolve 从 `_finishToFrame`/`_resolveToFrame` 移入 `_finishTombs`/`_resolveTombs`（上限各 **128**，FIFO；只存 `FrameId/Parent/ScopeId/Card/Encounter/Source/Terminal/ClosedAt`，不存对象），并清空 `Frame.Finish/Resolve/Card`；`_closed` 的 Frame 历史改为 `_closedSummaries`（轻量摘要，上限 64）。
+  - 删除 `_triggerRegs`（r37 里只写不读）——活动 Trigger 记录只在 `_triggerStack`。
+  - Scope：`TryCloseScope` 冻结时 `TeardownClosedScope` 清 `RootObj/Live`；任何 Scope 当 `PendingCommands==0 && Live.Count==0` 时清 `RootObj`（包括被 unknown 阻塞、永不 close 的菜单 Scope）；`_closedScopes` 上限 64。
+  - 新增 `MapStats(now)`：每 5 秒 `trace_map_stats`，`scope_close_ready` 里也附 `maps cmdRegs=… cmdTombs=… finishMap=… resolveMap=… finishTombs=… resolveTombs=… trigStack=… writers=… hpScopes=… liveScopes=… closedScopes=… openFrames=… closedFrames=… staleScopes=…`；`scope_stale_warning` 对 >60s 仍开放的 Scope 每 120s 提醒（只提醒、不删除不关闭）。
+  - 迟到/矛盾事件的墓碑识别：`finish_complete_contradiction`、`resolver_complete_after_close`、`finish_execute_start_after_terminal`、`countered_after_close`。
+
+## 实测结果（r38b，`24B5C69E…`）
+
+| 事件/指标 | A(host) | B(client) |
+|---|---|---|
+| execute_start | 21 | 48 |
+| finish_complete / finish_cancelled | 19 / 2 | 47 / 1 |
+| win_entered | 3 | 3 |
+| cleanup_begin / cleanup_confirmed | 3 / 3 | 3 / 3 |
+| scope_begin / scope_close_ready / scope_close_blocked | 109 / 106 / 3 | 164 / 161 / 3 |
+| cmd_enqueue / cmd_terminal | 479 / 479 | 647 / 647 |
+| cmd_terminal_cleanup | 8 | 7 |
+| trigger_begin / trigger_end | 711 / 711 | 861 / 861 |
+| hp_writer_open（origin 分布） | 46（subcommand 34、other 12） | 66（subcommand 40、other 14、remoteControl 12） |
+| hp_event_produced / hp_event_sent | 27 / 27 | 31 / 43（31 有 Scope + 12 unscoped） |
+| unscoped_shared_write | 0 | 12（全部 origin=remoteControl） |
+
+- **映射有界**（r38b `trace_map_stats`）：A `cmdRegs` 0–5（末 0）、B 0–6（末 0）；`cmdTombs` 均达到上限 **128** 后不再增长；`finishMap/resolveMap` 0–1；`liveScopes` 0–4（末 3）；`closedScopes` 从 0 增到上限 **64**。存活对象只剩活动命令/Trigger/Frame/writer 与下面 3 个 unknown 菜单 Scope（已清 RootObj）。
+- **末尾未关闭 Scope**：A/B 都恰好是 3 个：`#S1 CommandPlot`、`#S2 CommandSceneTransitAnimation`、`#S3 CommandSpecialAction`（`unknownTerminals=1` → `scope_close_blocked reason=unknownTerminal`，每 120s `scope_stale_warning`；r38b 各 6 次）。原因：这些早期菜单/非战斗命令走 `PlayerCommandHandler.ExecuteCommandNotInGame()`：Execute 后只 `CommandQueue.Remove`，**既不调用 `LogManager.AddLogByCommandEnd` 也不调用 `CommandFinished`**，追踪器观察不到它们的结束。清队时它们 `inQueueAtPrefix=0` → 按 r38 规则归 `unknown_removal`（不是 `skipped_invalid`、不是 `cleanup_dropped`）。这是有意的 fail-closed，不是追踪器泄漏；`liveScopes` 恒 ≤4。
+- **`cmd_terminal_inferred=0`**（r38b 没有"CheckIsValid=false 且无 Log 身份"的样本）；`cleanup_dropped` 正常出现（如 CommandCardFinish、CommandEnemyDeath）。`cmd_enqueue_rejected` B 48（A 0，与 r37 同因：`isStopReceiveNewCommand` 拒绝入队）。
+- **`resolver_complete_after_close`**：r38b A 2 / B 1（r38a A1/B1；r38c A2/B1；r38d A1/B3）。这是**击杀/清队时序**：Resolve 命令仍在执行时，战斗收尾已调用 `BattleOverResolveAndCleanAllCommand` 把它排队的 Finish 取消并关闭了帧；随后 Resolve 自己的 Execute 正常返回，`CommandFinished` 到达时其 Resolve 对象已在墓碑里 → 记 `resolver_complete_after_close`（不改帧）。r38c 起把 `completed_late` 计入 `CommandsCompleted`（命令本身确实正常返回）。不是错配。
+- 其它异常（r38b、r38d 均 0）：`trigger_end_unknown`、`trigger_end_out_of_order`、`trigger_end_unmatched`、`trigger_abandoned`、`trigger_dispatch_exception`、`finish_complete_contradiction`、`finish_execute_start_after_terminal`、`countered_after_close`、`cmd_terminal_after_retire`、`cmd_terminal_unregistered`、`hp_writer_close_unmatched`、`cleanup_error`、`scope_activity_after_close`。
+
+## A. 异步因果：确认存在 misattribution，并已修正
+
+- **r38a（未排除 remoteControl 的构建）**：B 端 `hp_writer_open` 中有 **18 条**调用栈为 `CoopRuntime.ExecuteControlBody → …Invoke → RNumber.SetNumberRegular` 的写入，却在 `_executingCommand` 非空时以 `viaExec=1` 归给了执行中的命令：`CommandStartBattlePhase ×12`、`CommandTriggeredRelic ×4`、`CommandCardEffectNoCast ×2`。例（t=26.281）：
+  ```
+  hp_writer_open w=1 source=set scope=#S16 exec=CommandStartBattlePhase viaExec=1
+    stack=RNumber.DMD<RollNumber.RNumber::SetNumberRegular><-RuntimeMethodInfo.InternalInvoke<-...<-CoopRuntime.ExecuteControlBody<-CoopRuntime.ApplyControlOrdered
+  ```
+  这直接回答 GPT 的问题 A：**命令 await 期间确实存在与它无因果关系的回调写 HP**，仅凭 `_executingCommand` 会误归因。
+- **r38b（最终规则，`24B5C69E…`）**：B 端 12 条 remoteControl writer 全部不再归入命令 Scope，成为 `unscoped_shared_write origin=remoteControl`（即使 `exec=CommandStartBattlePhase` 或 `CommandTriggeredRelic` 非空）；例（t=20.457 与 t=47.709）：
+  ```
+  unscoped_shared_write he=1 kind=set exec=CommandStartBattlePhase origin=remoteControl
+    note=remote_control_apply_during_local_command(非本地命令因果)
+    stack=RNumber...SetNumberRegular<-...<-CoopRuntime.ExecuteControlBody<-CoopRuntime.ApplyControlOrdered<-CoopRuntime.OnRemoteControl<-...<-CoopSession.OnPacket
+  ```
+  而正常来源保持归属：r38b writer_open 中 A `subcommand 34 / other 12`、B `subcommand 40 / other 14`。
+  - `subcommand` 栈例：`Character.DMD<TakeDamage> ← <DealDamage>d__1.MoveNext ← … ← <ExecuteNewSubCommand>d__21.MoveNext`（SubCommand 链，属于当前命令的结算）。
+  - `other` 栈例：`RNumber…SetRNumberByRNumberInfo ← <SetRNumberByInfoWithChaos>d__44.MoveNext ← … ← <SubmitChangeRNumber>d__61.MoveNext ← AsyncVoidMethodBuilder.Start ← RollNumberMa…`（async void 提交的改数；本轮均在执行中命令存活期间发生，故仍随执行中命令归属；若晚于命令结束才发生，它将落到 unscoped 或新的根 Trigger Scope，不会被猜给旧 Scope）。
+- r38d（最终构建 `63A8909C…`）复核：B `unscoped_shared_write` 11 条全部 `origin=remoteControl`，`exec` 可为空也可为 `CommandStartBattlePhase`；A 0 条；writer_open 中 A `subcommand 12 / other 10`、B `remoteControl 11 / subcommand 8 / other 12`；两端各 3 场胜利、0 状态不一致。
+
+## B. unscoped_shared_write 的生产者定位（P0）
+
+- r38a B 的 6 条、r38b B 的 12 条、r38d B 的 11 条 unscoped 写入，调用栈全部是：
+  ```
+  RNumber.DMD<RollNumber.RNumber::SetNumberRegular>
+   ← RuntimeMethodInfo.InternalInvoke ← RuntimeMethodInfo.Invoke ← MethodBase.Invoke
+   ← CoopRuntime.ExecuteControlBody ← CoopRuntime.ApplyControlOrdered ← CoopRuntime.OnRemoteControl ← … ← CoopSession.OnPacket
+  ```
+- 与游戏/插件日志逐条对照：这些写入与 `[敌人] 本机把怪 1 第 1 段血设成 8/16（怪总 30/60），广播设置指令，序=…`、`…第 2 段血设成 20/20…`，以及紧随的 `[难度] 已应用房主第 4 轮难度包：怪 2 只，指纹=1:16,20,24/60;2:16,20,24/60` 同一时刻发生；r38a 中同样对应 `[难度] 已应用房主第 2 轮难度包…`。
+- 源码定位：`EnemySync.ApplyScalePayload`（`EnemyScaleAction`，即房主下发的"组队难度包"）在客户端由 `EnemySync.ApplyScale` 从 `GameActionExecutor` 的 Control 分支调用；其中 `ScaleSections(enemy, curBefore, oldMax, want)` / `SetSectionValue` 经 `_rnSetRegular.Invoke` 调 `RNumber.SetNumberRegular` 写入各段。该路径只设 `_applying = true`，**没有** `SuppressHpEvents(true)`（与 `ApplyHpDeltaBatchArray` 不同），`ScaleSections/SetSectionValue` 也不先把新值登记进 `_hpSeen` → `EnemySync.OnNumberWritten` 的 `if (HpEventsSuppressed) return;` 拦不住 → `EmitHpSet` 把刚缩放后的各段当前值当作新的 HP 设值经 `Sync.Send(new EnemyHpSetAction…)` 广播（`hp_set_sent he=…`）。
+- **结论**：`unscoped_shared_write` 不是游戏的新战斗初始化，也不是上一张牌的触发链；它是**我们自己的难度缩放应用（Encounter 开战准备）在 Control 接收回调里写 HP，触发了二次 HP 设值事件**。按 GPT 的三层边界建议，它应归入 **EncounterBaseline / Encounter Entering**（难度缩放属于开战准备），不应归入上一个 OperationScope，也不应按时间归给上一张牌。r38 已在诊断上通过 `origin=remoteControl` 把它从执行中命令的 Scope 中排除并标 unscoped。
+- 备注（不在 r38 改，因为会改变同步行为）：若要消除这条二次广播，可在 `ApplyScalePayload` 写血段参照 `ApplyHpDeltaBatchArray` 加 `SuppressHpEvents(true)` 并在写前更新 `_hpSeen`；需单独评估对远端 HP 同步/回执的影响。正式协议应把难度缩放放进 Encounter 基线/初始化事务，而不是靠 HP set 事件表达。
+
+## C. 终态分类结果
+
+- 两轮均为：`skipped_invalid` 无样本（`cmd_terminal_inferred=0`）；`cleanup_dropped` 正常（被清队的 Finish、EnemyDeath 等，`inQueueAtPrefix=1`）；`unknown_removal` 仅来自 3 个菜单命令（`CommandPlot`、`CommandSceneTransitAnimation`、`CommandSpecialAction`，`ExecuteCommandNotInGame` 路径），`inQueueAtPrefix=0`。`UnknownTerminals` 门使这 3 个 Scope 不报 close_ready（`scope_close_blocked reason=unknownTerminal`）并周期 `scope_stale_warning`（r38b 两端各 6 次；r38d 两端各 3 次），直到进程关闭。这正是 GPT 要求的"第三种保留为未知终态，而不自动解释成正常跳过"。
+
+## D. 映射生命周期结果
+
+- 见上"映射有界"：`cmdRegs` 末 0–6、`cmdTombs` 封顶 128、`finishMap/resolveMap` ≤1、`finishTombs/resolveTombs` 随帧数增长到封顶后淘汰、`liveScopes` 最多 4（含 3 个 unknown 菜单 Scope）、`closedScopes` 封顶 64；`_triggerRegs` 已删除；`Frame` 关闭后清空 Finish/Resolve/Card 引用。对象不被长期强引用的设计已按 GPT 建议落地，并通过 47 次（r38b A）映射快照观测。
+
+## 残留 / 未覆盖
+
+- **联机旧账未解决**：r38b A 出现 **7 次状态不一致、3 次状态分叉**（例 00:18:00 @#9：本地 `敌=1:22/60,2:24/40` vs 对方 `敌=1:22/60,2:40/40`；00:18:47/49 @#27/#28 连续 2 次后分叉）；B 0；r38a A 1 次不一致、0 分叉；r38c、r38d 两端均 0。仍是 r28–r31 的 HP/校验时点残余，与只读诊断无关。与 GPT 判断一致：事务边界进展不代表旧 HP 时序问题已解决。
+- **未覆盖**：Running-at-cleanup（`finish_keep_running=0`）、反制（`countered_start=0`）、`resolver_complete_no_finish=0`、GameOver 清队（`gameover_cleanup=0`）、真正嵌套帧、Spawn/AutoPlay、遗物→Trigger→孙命令（r38 仍 0）、>20s 未关帧（`stale_frame_warning=0`）；Trigger 异常路径（`trigger_dispatch_exception`/`trigger_abandoned` 均 0，机制未在实机异常中触发）；`skipped_invalid` 无样本。
+- **结论**：r38 完成 GPT 的 P0 验证与修正——异步因果边界（remoteControl 误归）已确认并修正；unscoped 写者定位到 `EnemySync.ApplyScalePayload`（难度缩放，属 Encounter 开战准备）；终态三分类与未知终态 fail-closed 已生效；诊断映射有界化已落地。**仍不冻结协议边界、不做正式 ResolutionGroup**。下一步：先按 GPT 的三层边界定义 EncounterBaseline（含难度缩放）/ OperationScope / EnemyPhaseScope，再开始 `ResolutionGroup` Shadow 收集器；同时补 Running-at-cleanup、反制、GameOver、嵌套、遗物孙命令、Trigger 异常路径样本。

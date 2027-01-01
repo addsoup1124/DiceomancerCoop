@@ -1,15 +1,33 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 37 + diagnostic ResolutionTrace; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 38 + diagnostic ResolutionTrace; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
-Built: 2027-01-01 Asia/Shanghai
+Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   6b8ee68bbf85da873990bf550c208db8a2a7cdca9e84528670f9a22d67f20e70
+DiceomancerCoop.dll   63a8909c2607bf7018343fb76e037d8b55e73f6a945d4e7801349d50e45d8a1a
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 79/79 tests pass.
-- Round 37 diagnostic build (6B8EE68B, 886,272 B, not packaged in the full zip): ResolutionTrace r37 adds OperationScope shadow
+- Round 38 diagnostic build (63A8909C, 896,000 B, not packaged in the full zip): ResolutionTrace r38 —
+  async causality: HP writers whose stack is CoopRuntime.ExecuteControlBody (remote Control apply) are no longer attributed
+  to the executing local command's scope (origin=remoteControl → unscoped_shared_write); writer origin/stack recorded.
+  Trigger stack identity check (ReferenceEquals) + AddTrigger Harmony finalizer for exception paths.
+  Explicit CheckIsValid capture for all 41 ICommand overrides; terminal classification skipped_invalid / cleanup_dropped /
+  unknown_removal, and unknown terminals block scope close_ready (fail-closed).
+  Bounded diagnostic maps: command tombstones 128, finish/resolve tombstones 128, frame summaries 64, closed scopes 64;
+  5-second trace_map_stats.
+  Four LAN runs 2027-01-02 00:10–00:27. r38a showed 18 remoteControl-stack HP writers misattributed to executing commands
+  on B (CommandStartBattlePhase×12, CommandTriggeredRelic×4, CommandCardEffectNoCast×2); from r38b all such writes are
+  unscoped origin=remoteControl. unscoped_shared_write producer identified: EnemySync.ApplyScalePayload (host difficulty
+  package) → ScaleSections → RNumber.SetNumberRegular → OnNumberWritten → EmitHpSet (secondary HP-set broadcast);
+  this is Encounter setup/difficulty scaling, not battle init and not a card's trigger chain. 3 menu scopes (CommandPlot,
+  CommandSceneTransitAnimation, CommandSpecialAction via ExecuteCommandNotInGame) stay unknown_removal and are blocked
+  by design (no Log/CommandFinished on that path). Not covered: relic→trigger→grandchild command, Running-at-cleanup,
+  counterspell, GameOver cleanup, nested frames, Spawn/AutoPlay, skipped_invalid, trigger exception paths.
+  r38b A had 7 mismatches / 3 forks (old HP timing residual; B 0); r38c/r38d both 0. Trace only, no sync behavior change.
+  See docs/RESOLUTION-TRACE-FINDINGS.md (sixth diagnosis).
+- Round 37 diagnostic build (6B8EE68B, 886,272 B, superseded by r38): ResolutionTrace r37 adds OperationScope shadow
   tracking (`ResolutionTrace.Scope.cs`): command enqueue identity (AddCommand/InsertCommand postfix), synchronous TriggerManager
   dispatch identity (AddTrigger prefix+postfix; the engine has no trigger queue), command terminal marking (including inferred
   skip and cleanup drops), unique HP writer lease IDs, and HP event attribution to the current command/trigger scope.
