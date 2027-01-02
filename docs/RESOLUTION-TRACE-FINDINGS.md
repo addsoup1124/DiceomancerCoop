@@ -1264,3 +1264,43 @@ r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 1
 - v4 仍为设计稿：§11 仅剩实现期验证项（`PeerWatermark` 数据量、主机 `authHp` 镜像边界、回退开关与 ContentVersion 8、`PeerIncarnation` 分配、CheckDeath override 运行时盘点、`deathCompleted` 判定点、`WinPrefix`/`CheckWinOrLose` 分工、Reject 后 `Damage` 展示）；§12 测试计划补死亡状态机用例。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；下一步：对 v4 死亡链状态机做短复审 → 通过后新开 `sync/hp-revision` 最小实现。
 
+
+---
+
+# 第二十一次记录（r53，2027-01-03）：HP revision 协议设计稿 v5（死亡终态 DeathCommitted、EnemyRosterRevision、deathCompleted 完成点、一次性放行权）；只设计、不改代码
+
+**范围**：按 GPT 对 v4 的复审，r53 **不改任何代码、不新增挂点（仍 173 个）、不改同步行为、不动诊断主线和 `sync/enemysync-scaling-fix` 分支**；只把 `docs/HP-REVISION-PROTOCOL-DESIGN.md` 从 v4 修订为 v5。
+
+## 1. 死亡终态 `DeathCommitted`（GPT r52 §1，跨客户端在途 Set）
+- 同一 `(EncounterEpoch, EnemyId)` 内，**主机正式提交全段归零即进入不可逆死亡终态** `deathCommitted[enemyId]=true`（`HpCommit` 带 `DeathCommitted=1`）。
+- 之后**任何会把 HP 恢复为正数的 Set / 内部缩放写入一律拒绝** → `HpReject(TargetAlreadyDead)`；旧 `BaseRev` 的 Set 不能绕过终态重基；旧 `DeltaBatch` 本就 `HpReject(RebaseUnsafe)`。
+- **主机接收顺序决定并发先后**：Set 先提交可能改变最终 HP；全段归零先提交则终态成立、后到 Set 被拒。消除「C 因全段 0 启动死亡链、B 的在途 Set 7 随后又被主机接受」。
+- **换 epoch 才重置死亡状态**（`deathCommitted`/`authorityHpDead`/`deathReleased`/`deathCompleted` 全清）；复活需独立语义，本期不做。
+- 各客户端仍等自己的 Pending 全部终结后才放行；`deathReleased`/`deathCompleted` 在 epoch 内单调、`deathReleased=true` 后不复位。
+- §4.2 流程更新：第 7 步死亡终态拒收；第 12 步全段 0 置 `deathCommitted`；§6.2 更正：**收到零血 Commit 只更新 `authorityHpDead` 并调用 `TryReleaseDeath`，不直接触发死亡链**。
+
+## 2. CheckDeath 三层门控（GPT r52 §2）
+- 第一层：运行时反射盘点 `CharacterEnemy` 子类声明的 `CheckDeath`（已知 `EnemySkeleton`、`EnemyBlankLayer`），逐个 prefix；**prefix 只判断、不置位**。
+- 第二层：`CommandEnemyDeath` 构造入口最终门控，**只有这一层负责原子置 `deathReleased=true`（一次性放行权）**，再允许构造。
+- 第三层：`(EncounterEpoch, EnemyId)` 幂等。
+- `SummonBase` 分类列入实现期核查（是否参与当前战斗的敌人集合/死亡结算/胜利判定）。
+
+## 3. 权威敌人集合版本 `EnemyRosterRevision`（GPT r52 §3）
+- 主机维护权威有效敌人集合，集合变化（死亡移除/逃离/移除/召唤物清理）时 `++enemyRosterRev`；随快照/提交下发，带 `EncounterEpoch`。
+- 客户端**只有收到更新的权威集合版本**后才可认为离场生效——不能只靠客户端自己观察到怪物消失。
+- `WinPrefix` 最终门控：A 条件 = `authorityHpDead` 或 `EnemyRosterRevision` 权威集合移除（不机械要求每只怪 `authorityHpDead`）；B 条件 = `deathCompleted` + 无可能改变胜负的未终结 Pending。
+- 检查 `CommandBattleOver(true)` 到达 `BattleManager.Win()` 之前有无其他不可逆副作用（不能只挡最后 `Win()`）。
+
+## 4. `deathCompleted` 实际完成点（GPT r52 §4）
+- `deathReleased`：`CommandEnemyDeath` 最终门控成功时置位。
+- `deathCompleted`：按 r52 反编译，`EnemyDieStart` 内 `EnemyPerish`（`allEnemy.Remove`）→ `DeathLogic`（`isDead=true`、`EnemyDieStart` trigger、`IntentionRemove`、`CampaignManager` 计数）→ `_dieMmfPlayer.PlayFeedbacks()` → `RemoveAllAbilities()` 都**同步**完成，之后才 `await UniTask.Delay(1000)` → `Destroy`。→ 在 `RemoveAllAbilities()` 之后（或 `DeathLogic`/`RemoveAllAbilities` postfix 组合）置 `deathCompleted=true`；**不等 1s 后 Destroy，也不单凭 `isDead=true`**（`isDead` 在 `DeathLogic` 里就设了）；若某 `DeathLogic` override 异步化，以实际完成点为准。
+
+## 5. Reject 后区分游戏逻辑副作用（GPT r52 §5）
+- 表现分层保持（接受 HP/血条一次回跳、不做不可逆回滚；纯视觉破段可先播、逻辑性破段副作用须权威确认；死亡链/胜利乐观阶段不启动）。
+- 新增实现期核查项：本地 `TakeDamage` 已触发 `TriggerManager`（`CharacterLoseLife`/`DamageBeenDealt` 等）、能力/意图变更等**共享游戏逻辑副作用**不会因 `HpReject` 自动回滚——逐项分类哪些纯本地展示、哪些改变共享状态、哪些依赖原版命令同步不会重复/分叉，确保拒绝旧 Delta/死亡终态拒收后不留下无法修复的非 HP 状态差异（不要求本期实现 DamageIntent）。
+
+## 6. 未改 / 限制
+- 代码 0 改动、挂点仍 173、zip 仍 r31、二进制仍 r48 `498923EE…`；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）均未动。
+- v5 仍为设计稿：§11 为实现期验证项；§12 测试计划补死亡终态/跨客户端竞态/`EnemyRosterRevision` 用例；下一步：v5 短复审 → 通过后新开 `sync/hp-revision` 最小实现。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。
+

@@ -1,4 +1,4 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 52 docs + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 53 docs + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
@@ -9,6 +9,13 @@ LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 141/141 tests pass.
+- Round 53 docs only (no code change; binary remains 498923EE, 940,544 B, 173 hooks):
+  HP-REVISION-PROTOCOL-DESIGN.md v5: DeathCommitted terminal (host committing all-zero makes it irreversible in
+  the epoch; later positive-restoring Set/internal writes -> HpReject(TargetAlreadyDead); reset only on new epoch);
+  second-layer CommandEnemyDeath ctor atomically sets deathReleased once; deathCompleted set after EnemyPerish ->
+  DeathLogic -> RemoveAllAbilities completes (not Destroy, not isDead alone); EnemyRosterRevision authoritative enemy-set
+  version for WinPrefix condition A; check other irreversible effects before Win(); shared-logic side-effect audit
+  item after Reject; zero-HP HpCommit only updates authorityHpDead and calls TryReleaseDeath.
 - Round 52 docs only (no code change; binary remains 498923EE, 940,544 B, 173 hooks):
   HP-REVISION-PROTOCOL-DESIGN.md v4: death state machine split into authorityHpDead / deathReleased /
   deathCompleted; release = authorityHpDead && pending[e].Count==0 && !deathReleased; three-layer CheckDeath gating
