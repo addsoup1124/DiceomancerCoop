@@ -1,13 +1,12 @@
-# HP Revision 协议设计稿 v5（同步线，r53）— 只设计，不写实现
+# HP Revision 协议设计稿 v6（同步线，r54）— 只设计，不写实现
 
-> 状态：**设计稿 v5 / 待评审（死亡终态 + 权威敌人集合版本补齐后即可进入 `sync/hp-revision` 最小实现）**。v1 = r49（`d15d82e`）、v2 = r50（`e1fea35`）、v3 = r51（`d95bc88`）、v4 = r52（`0a19a89`）；本版按 GPT 对 v4 的复审修订：
-> ① **死亡终态 `DeathCommitted`**：同一 `(EncounterEpoch, EnemyId)` 内，主机正式提交全段归零后该怪进入不可逆死亡终态；后续任何把 HP 恢复为正数的 Set/内部缩放写入一律拒绝（`HpReject(TargetAlreadyDead)`），旧 `BaseRev` 的 Set 也不能绕过；换 epoch 才重置。解决「C 因全段 0 启动死亡链、B 的在途 Set 7 随后又被主机接受」的跨客户端竞态；
-> ② **`deathReleased` 只由第二层 `CommandEnemyDeath` 构造 prefix 原子置位一次**（第一层 `CheckDeath` prefix 只判断）；`deathReleased`/`deathCompleted` 在 epoch 内单调不复位；
-> ③ **`deathCompleted` 实际完成点**：`EnemyPerish → DeathLogic → RemoveAllAbilities` 同步完成后置位（不等 1s 后 `Destroy`，不单凭 `isDead=true`）；
-> ④ **`EnemyRosterRevision`**：权威有效敌人集合版本（主机 bump，带 `EncounterEpoch`）；`WinPrefix` 的 A 条件（权威清场/离场）必须依据更新的权威集合版本，不能靠客户端自己观察怪消失；并检查 `CommandBattleOver(true)` 到达 `Win()` 之前的其他不可逆副作用；
-> ⑤ **Reject 后区分游戏逻辑副作用**：`TriggerManager`/`CharacterLoseLife`/能力意图等由本地 `TakeDamage` 触发的共享逻辑，实现前逐项核实并在 §11 列出核查项；
-> ⑥ §2.3/§4.2/§4.7/§6.2/§10/§11/§12/§13 同步更新。
-> **r53 未改任何代码、未新增挂点、未改同步行为、未动诊断线与 `sync/enemysync-scaling-fix`。**
+> 状态：**设计稿 v6 / 可进入 `sync/hp-revision` 最小实现**。v1 = r49（`d15d82e`）、v2 = r50（`e1fea35`）、v3 = r51（`d95bc88`）、v4 = r52（`0a19a89`）、v5 = r53（`da9ab24`）；本版按 GPT 对 v5 的复审补三项实现边界：
+> ① **主机本地死亡链同样遵守 `DeathCommitted`**：主机本地原版 `TakeDamage → CheckDeath → CommandEnemyDeath` 在正式提交死亡终态前也暂被拦截；主机提交 `HpCommit` 后更新本机 `authorityHpDead`/`deathCommitted` 并调用 `TryReleaseDeath`；死亡终态后主机本地正数 Set/内部写入必须在写入入口阻止（不能先改游戏对象再只拒绝广播）；
+> ② **所有减少 Pending 的路径统一调用 `TryReleaseDeath(enemyId)`**（Commit、HpReject、快照水位线清理、opLog 淘汰回 `HpSnapshot` 等）；`TryReleaseDeath` 只请求一次安全重评估，真正 `deathReleased=true` 仍只由第二层 `CommandEnemyDeath` 构造 prefix 原子置位；
+> ③ **`RequiredRosterRevision` 最终版本屏障**：主机决定战斗结束时生成权威胜利确认（带 `EncounterEpoch` + `RequiredRosterRevision`）；客户端只有收到的权威集合版本达到该要求，且本地 `deathCompleted`/Pending 条件满足，才放行 `WinPrefix`——不能只比较客户端已知最新版本；
+> ④ **Reject 后共享逻辑副作用为实现验收门槛**（不是清单即结）：逐项追踪本地动画/伤害数字、HP 血条、已同步根操作副作用、能力意图死亡计数等共享状态、依赖 HP 归零触发的副作用；发现无法恢复的共享副作用不得当偶发视觉差异接受；
+> ⑤ **实现顺序**：先做独立 Core 状态机测试（全段归零 → 跨客户端在途 Set → Reject → Pending 清空 → 死亡放行 → 死亡完成 → 胜利确认），再接入 Unity/Harmony 与双开实机。
+> **r54 未改任何代码、未新增挂点、未改同步行为、未动诊断线与 `sync/enemysync-scaling-fix`。**
 > 证据：`docs/RESOLUTION-TRACE-FINDINGS.md` r47 §3（r45 日志时间线实证）、r48（HP 通道口径更正）。
 
 ---
@@ -140,7 +139,22 @@ Pending Local Operations ← 本机已执行、主机尚未终结的操作（按
 
 **并发裁决（v5）**：主机接收顺序决定并发操作先后——`Set` 先提交则可能改变最终 HP；全段归零先提交则 `deathCommitted=true`，后到的 `Set`（无论 BaseRev 多旧/多新）一律 `HpReject(TargetAlreadyDead)`。这消除「C 因全段 0 启动死亡链、B 的在途 Set 7 随后又被主机接受」的跨客户端竞态。
 
-### 4.3 主机自己的操作
+### 4.3 主机自己的操作（v6：主机本地死亡链同样遵守 `DeathCommitted`）
+
+- 主机本地伤害/设值：本地游戏已应用 → 直接走同一「提交」路径（`OpId=(hostPeer, inc, enemy, ++seq)`，无需请求/确认），`rev = ++hostNextRev`，`ResultSections` = 主机当前值，广播 `HpCommit`（`FromPeer=host`，客户端不产生 Pending）。
+- 主机本地操作的 `OpKind` 也按 §5 分类（主机自己的 Delta 是原生结算，无重基问题）。
+- **主机不是「绕过终态」的特权端（GPT r54 §1）**：
+  - 主机本地原版 `TakeDamage → … → CheckDeath → CommandEnemyDeath` 与客户端走**同一套**三层门控；在主机正式提交死亡终态之前，`CheckDeath`/`CommandEnemyDeath` 同样被拦（`deathCommitted[enemyId]` 尚未置位、`deathReleased[enemyId]` 未放行）。
+  - 主机本地零血时：先由 `HpCommit` 提交路径把 `deathCommitted[enemyId]=true`、`authorityHpDead[enemyId]=true`（广播 `HpCommit{DeathCommitted=1}`），然后本机调用 `TryReleaseDeath(enemyId)`；第二层 `CommandEnemyDeath` 构造 prefix 取得一次性放行权（`deathReleased=true`）后，本地死亡链才启动。
+  - 主机死亡终态后，本机任何正数 Set / 内部写入（`HostInternalHpUpdate`）**必须在写入入口就阻止**（不调用 `SetSectionValue`，或可靠恢复到权威零血），不能「先改游戏对象再只拒绝广播」；`authHp` 保持全段 0。
+  - 主机同样维护 `authorityHpDead`/`deathReleased`/`deathCompleted`/`deathCommitted`，与客户端共用 §6.5 的放行条件（主机 `pending` 恒空，但同样要等 `deathCommitted` 正式提交后再放行）。
+
+### 4.4 主机内部写入（GPT 复审 §2.3 C / r54 §1）
+- **所有会改变 HP 的主机内部写入**都必须纳入 revision：`ApplyScalePayload`（难度包）、`ScaleSections`/`FillSections`（`ScaleNewEnemiesCore`、`RescaleOnRosterChange`）、开战初始化、任何 `SuppressHpEvents` 包住的写血段。
+- 统一入口 `HostInternalHpUpdate(enemyId, newSections, reason)`：**先检查 `deathCommitted[enemyId]`**——若已进入死亡终态且 `newSections` 非全段 0（会恢复正数）→ **拒绝，不写游戏对象、不 bump rev、不广播**（记日志/诊断）；否则写 authHp → `rev = ++hostNextRev[enemyId]` → 广播 `HpCommit{OriginOpId=0, OpKind=Internal, ResultSections=newSections, Cause=reason}`；若 `newSections` 全段 0 → 置 `deathCommitted[enemyId]=true`、`authorityHpDead[enemyId]=true` 并调用 `TryReleaseDeath(enemyId)`。
+- 若内部缩放跨越整个遭遇（人数变化重算全怪）：同 epoch 内**逐怪 bump rev**（不换 epoch，避免客户端 Pending 失效）；已 `deathCommitted` 的怪跳过/保持 0。
+- **快照一致性边界**：`Snapshot()` 读 HP 与 `HpRev` 同一一致性点——读前/读后各取一次 `hostNextRev`，变化则重读；只在 `CmdBusy()==false` 且无在途 `ClientHpOp` 处理中时生成（`CmdBusy()`/`ApplyingRemote` 从「正确性依赖」降级为「减少重读」）。
+
 - 主机本地伤害/设值：本地游戏已应用 → 直接走同一「提交」路径（`OpId=(hostPeer, inc, enemy, ++seq)`，无需请求/确认），`rev = ++hostNextRev`，`ResultSections` = 主机当前值，广播 `HpCommit`（`FromPeer=host`，客户端不产生 Pending）。
 - 主机本地操作的 `OpKind` 也按 §5 分类（主机自己的 Delta 是原生结算，无重基问题）。
 
@@ -230,18 +244,20 @@ Pending Local Operations ← 本机已执行、主机尚未终结的操作（按
 
 **Delta 重基被拒例子**：B 本地伤害（基准 `[1,5]`→`[0,3]`，Delta `[−1,−2]`，baseRev=5）；主机先有他人操作到 `[0,5]`（rev6）。主机收 B 的 Delta：`BaseRev<6` 且 `OpKind=DeltaBatch` → `HpReject(RebaseUnsafe, AuthSections=[0,5], CurrentRev=6)`；B 回滚到 `[0,5]`。
 
-### 6.3 收到 `HpReject`
+### 6.3 收到 `HpReject`（v6：终结后重新评估放行）
 1. 移除对应 Pending。
 2. `authHp = reject.AuthSections`、`appliedRev = reject.CurrentRev`（若更大）。
 3. 重放剩余 Pending，静默写回差异。
 4. 若该怪的乐观 HP 曾为 0 且死亡被延迟（§6.5）→ 清除「待确认归零」标记，不触发死亡。
+5. **统一调用 `TryReleaseDeath(enemyId)`**（GPT r54 §2）：`HpReject` 也是 Pending 终结路径——若此前主机已提交全段 0（`authorityHpDead=true`）但本机仍有 Pending 未放行，Pending 清空后必须立即重评估放行条件（否则要等下一次周期检查甚至漏掉）。`TryReleaseDeath` 只请求重评估，真正 `deathReleased=true` 仍由第二层 `CommandEnemyDeath` 构造 prefix 原子置位。
+6. 若 `reject.Reason == TargetAlreadyDead`：权威已进入死亡终态（`authorityHpDead=true`、`deathCommitted=true`）→ 按 5 重评估；本机不再保留任何会恢复正数的 Pending。
 
 ### 6.4 静默写回（不重复副作用）
 - 重放/重算只改**分段数值**：`SuppressHpEvents(true)` + `_applying=true` + 直接 `SetSectionValue`，**不触发** `OnNumberWritten` 广播、不调 `CheckDeath`、不播受击/死亡 VFX、不产生 `hp_event_*` 业务事件。
 - 仅当 `localView != 当前段值` 时才写；相同不写。
 - `SyncSectionFlags`/`RefreshHealthBar` 可调用（纯 UI 状态，不触发死亡链）。
 
-### 6.5 死亡 / 胜利结算：权威死亡状态机（v5，GPT r52 复审）
+### 6.5 死亡 / 胜利结算：权威死亡状态机（v6，GPT r52/r54 复审）
 
 **事实：原版死亡链不止在 `TakeDamage` 里触发。**
 - `Character.TakeDamage` → `TakeDamageWithoutDefence` → `LoseLife` → `CharacterEnemy.SetHealthPoint` → `HealthSectionSubNumber` → `BreakEnemyCurrentHealthBar` → `CheckDeath()`（`CurrentHealthBarIndex >= sections.Count` 时）。
@@ -253,7 +269,7 @@ Pending Local Operations ← 本机已执行、主机尚未终结的操作（按
 
 **CheckDeath override 盘点（r52 核对反编译源码）**：`Character.CheckDeath`（virtual 空）→ `CharacterPlayer.CheckDeath`（玩家，不走本协议）→ **`CharacterEnemy.CheckDeath`**（`new CommandEnemyDeath(this)`）；子类 override：**`EnemySkeleton.CheckDeath`**（仅 `_headState == NoHead` 时 `base.CheckDeath()`，否则不调）、**`EnemyBlankLayer.CheckDeath`**（**直接 `new CommandEnemyDeath(this)`，不调 base**）、`SummonBase.CheckDeath`（private，独立体系，**实现前必须分类**：它是否参与当前战斗的敌人集合/死亡结算/胜利判定——参与则纳入门控与生命周期跟踪，不参与则明确排除）。另 `EnemyPigKing`/`EnemyScareCrow`/`EnemySuperGoose` 覆写 `DeathLogic`。→ **只 patch 基类 `CharacterEnemy.CheckDeath` 会漏掉 `EnemyBlankLayer` 这类不调 base 的派生类**。
 
-**v5 规则**
+**v6 规则**
 
 1. **乐观显示**：客户端可即时显示乐观 HP 变化（含乐观归零的段值/血条），但**不得**提前进入最终死亡/胜利结算链。
 2. **主机死亡终态（DeathCommitted）——跨客户端在途 Set 的解法（GPT r52 §1）**：
@@ -266,9 +282,10 @@ Pending Local Operations ← 本机已执行、主机尚未终结的操作（按
    - **第一层：盘点所有 `CheckDeath` 实现**。运行时反射遍历 `CharacterEnemy` 子类，找声明了 `CheckDeath` 的类型（已知 `EnemySkeleton`、`EnemyBlankLayer`），逐个挂 Harmony prefix；prefix 只**判断**当前是否允许继续（返回 false 跳过），**不修改 `deathReleased`**。
    - **第二层：`CommandEnemyDeath` 构造入口做最终门控，并原子地取得一次性放行权**：仅当放行条件满足（见 4）时，在 prefix 中**先原子置 `deathReleased[e]=true`（一次性）** 再允许构造函数执行；否则 prefix 返回 `false` 跳过。**只有这一层负责设置 `deathReleased=true`**（避免两层都改导致重复放行或次序不一致）。
    - **第三层：死亡执行幂等**：以 `(EncounterEpoch, EnemyId)` 为键，`deathReleased`/`deathCompleted` 保证多个周期检查、多个 commit、重复快照只启动一次死亡流程。
-4. **死亡放行条件（v5）**：
+4. **死亡放行条件（v6）**：
    - `release(e) = authorityHpDead[e] && pending[e].Count == 0 && !deathReleased[e]`（`authorityHpDead` 在主机 `DeathCommitted` 后单调 true）。
    - 有未终结 Pending 先等它们终结（`HpCommit`/`HpReject` 都会推进该怪水位线并可能清空 Pending）；`deathReleased` 一旦置 true 不再复位。
+   - **统一入口 `TryReleaseDeath(enemyId)`（GPT r54 §2）**：**所有让 Pending 数量减少的路径**——`HpCommit`（含自身确认移除 Pending）、`HpReject`（§6.3）、全量快照/`HpSnapshot` 的水位线清理（§6.6）、opLog 淘汰回 `HpSnapshot` 后的清理——在清理后**都必须调用 `TryReleaseDeath(enemyId)`**；它只做一次安全的条件重评估（`authorityHpDead && pending[e].Count==0 && !deathReleased` → 置「可放行」标志/直接触发一次 `CheckDeath` 调用），**真正 `deathReleased=true` 仍只由第二层 `CommandEnemyDeath` 构造 prefix 原子置位**（避免两处各自改状态）。
    - **反例（v4 遗留，GPT r52）**：B 的 Set 7 还在网络途中，A 先提交全段 0，C 无 Pending 满足放行启动死亡链，随后 B 的 Set 7 抵达主机并被接受 → 已死对象收到 7。**v5 由主机 `DeathCommitted` 终态拒绝该 Set（`HpReject(TargetAlreadyDead)`）**，C 的死亡链不会与后续权威 HP 冲突。
 5. **三个独立状态（GPT 复审 §关键修订）**：
    | 状态 | 含义 | 置位/清除 |
@@ -280,11 +297,11 @@ Pending Local Operations ← 本机已执行、主机尚未终结的操作（按
    - `deathReleased`：在 `CommandEnemyDeath` 最终门控成功时置位（启动死亡链）。
    - `deathCompleted`：在 `EnemyPerish` 及其内部死亡逻辑与必要的战斗状态副作用执行完成后置位——按 r52 反编译：`EnemyDieStart()` 内 **`EnemyPerish`（`allEnemy.Remove`）→ `DeathLogic()`（`isDead=true`、`EnemyDieStart` trigger、`IntentionRemove`、`CampaignManager` 计数）→ `_dieMmfPlayer.PlayFeedbacks()` → `RemoveAllAbilities()`** 都是**同步**完成，之后才 `await UniTask.Delay(1000)` → `Destroy`。因此实现时可在 `RemoveAllAbilities()` 之后（或 `DeathLogic`/`RemoveAllAbilities` 的 postfix 组合）置 `deathCompleted=true`，**不等 1 秒后的 `Destroy`，也不单凭 `isDead=true` 推断**（`isDead` 在 `DeathLogic` 里就设了，但 `RemoveAllAbilities` 等尚未完成）。若 `EnemyPerish` 或其中死亡逻辑存在异步完成路径，以实际完成点为准。
    - 说明：`EnemyDieStart` 是 `async UniTask`，但 `Destroy` 之前的部分同步执行到第一个 `await`；实现时以「`RemoveAllAbilities()` 返回」为本地死亡逻辑完成点（若发现某个 `DeathLogic` override 异步化，再以实际完成钩子为准）。
-7. **胜利判定（GPT r52 §3）**：`WinPrefix`（`BattleAbort.cs` 233）为**最终权威门控**；`CheckWinOrLose` 只负责避免过早反复发起 `CommandBattleOver(true)`；`CommandBattleOver(true)` 其他直接构造路径也须经过同一最终门控（**并检查到达 `BattleManager.Win()` 之前有没有其他不可逆副作用**——不能只挡最后的 `Win()` 却让过早启动的战斗结束命令先改变命令队列/游戏状态；实现时确认 `CommandBattleOver` 构造与 `Execute` 的全部副作用点）。放行需两条件：
+7. **胜利判定（GPT r52 §3 / r54 §3）**：`WinPrefix`（`BattleAbort.cs` 233）为**最终权威门控**；`CheckWinOrLose` 只负责避免过早反复发起 `CommandBattleOver(true)`；`CommandBattleOver(true)` 其他直接构造路径也须经过同一最终门控（**并检查到达 `BattleManager.Win()` 之前有没有其他不可逆副作用**——不能只挡最后的 `Win()` 却让过早启动的战斗结束命令先改变命令队列/游戏状态；实现时确认 `CommandBattleOver` 构造与 `Execute` 的全部副作用点）。**v6 新增最终版本屏障**：客户端「已知最新 `EnemyRosterRevision`」不等于「主机当前最新」——主机决定战斗结束时生成**权威胜利确认**（`WinConfirm`，带 `EncounterEpoch` + **`RequiredRosterRevision`**；可随 `HpCommit`/全量快照携带，或独立小消息）；客户端**只有收到的权威集合版本达到 `RequiredRosterRevision`**（且 `RequiredRosterRevision >= 本地已知`），并且本地 `deathCompleted`/Pending 条件满足，才放行 `WinPrefix`；**不能仅凭 `rosterRev >= 本地已知` 通过**（客户端可能还没收到主机后续的 revision 9 逃离事件）。放行需两条件：
    - **A. 权威 HP/有效敌人集合条件**：当前遭遇参与胜负判定的敌人，主机已确认死亡（`authorityHpDead`）**或**主机已确认不再属于当前有效敌人集合。**必须使用权威的 `EnemyRosterRevision`**（见 §2.3/§4.7）：主机在有效敌人集合变化时 bump 并随快照/提交下发（带 `EncounterEpoch` + 版本）；客户端**只有收到更新的权威集合版本**后才可认为逃离/移除/召唤物清理等离场已生效——不能只靠客户端自己观察到怪物消失，否则可能拿旧集合提前判胜。**不机械要求每只怪 `authorityHpDead=true`**。
    - **B. 本地死亡生命周期条件**：所有已权威确认死亡的敌人，本地 `deathCompleted`（见 6），且没有尚未终结、可能改变胜负结果的 HP Pending。
    - 两条件都满足才放行 `WinPrefix`；`CheckWinOrLose` 不得自行维护与 `WinPrefix` 不同的判定状态。
-8. **各端执行本地死亡链，但由同一份权威结果驱动、每怪每 epoch 只一次**：不改成「只有主机 CheckDeath」（现有设计需要各端维护自己的游戏实例；现有远端 HP 应用也调本地 `CheckDeathIfDead`，改成只主机执行会让客户端敌人对象/战斗结束/后续表现脱节，需另行证明）。
+8. **各端执行本地死亡链（含主机），由同一份权威结果驱动、每怪每 epoch 只一次（GPT r54 §1）**：不改成「只有主机 CheckDeath」（现有设计需要各端维护自己的游戏实例；现有远端 HP 应用也调本地 `CheckDeathIfDead`，改成只主机执行会让客户端敌人对象/战斗结束/后续表现脱节，需另行证明）。**主机本地同样遵守 `DeathCommitted`/`TryReleaseDeath`/三层门控**：主机本地 `TakeDamage → CheckDeath → CommandEnemyDeath` 在正式提交 `HpCommit{DeathCommitted=1}` 之前也被拦；提交后本机更新 `deathCommitted`/`authorityHpDead` 并调用 `TryReleaseDeath`；死亡终态后主机本地正数 Set/内部写入在写入入口阻止（见 §4.3/§4.4），不能先改游戏对象再只拒绝广播。
 9. **乐观归零被否决（`HpReject` / 后续权威 >0）**：`authorityHpDead=false`、`deathReleased=false` → `CheckDeath` 一直被门控 → 死亡从未发生；`RecomputeLocalView` 静默写回恢复 HP。
 10. **表现分层（GPT r52 §5）**：接受一次 HP/血条**回跳**，不做不可逆表现回滚；并**区分游戏逻辑副作用**：
 
@@ -295,17 +312,19 @@ Pending Local Operations ← 本机已执行、主机尚未终结的操作（按
    | 破段表现 | **纯视觉破段**可先播；**会触发游戏逻辑/移除能力/改变敌人生命周期**的破段副作用必须服从权威确认 | 纯视觉不要求反向播放；逻辑副作用不执行 |
    | 死亡动画、死亡链（`CommandEnemyDeath`/`EnemyDieStart`/`DeathLogic`） | **不允许启动** | 无需撤销 |
    | 胜利结算（`Win`） | **不允许启动** | 无需撤销 |
-   | **共享游戏逻辑副作用**（`TriggerManager`、`CharacterLoseLife`、能力/意图变更等，由本地 `TakeDamage` 触发） | 实现前必须逐项核实：哪些纯本地展示、哪些改变共享状态、哪些依赖原版命令同步不会因 HP 请求被拒而重复/分叉 | **不自动回滚**；必须保证拒绝旧 Delta 不会留下无法修复的非 HP 状态差异（见 §11 实现期核查项） |
+   | **共享游戏逻辑副作用**（`TriggerManager`、`CharacterLoseLife`、能力/意图变更、死亡计数等，由本地 `TakeDamage` 触发） | **实现验收门槛（GPT r54 §5）**：逐项追踪——纯本地动画/伤害数字可保留；HP/血条静默恢复权威值；已同步的根操作副作用确认各端只执行一次；能力/意图/死亡计数等共享状态验证拒绝后不留分叉；依赖 HP 归零触发的副作用必须服从权威死亡终态 | **不自动回滚**；**若发现某个共享副作用在 Reject 后无法恢复，不得当偶发视觉差异接受**（可能造成长期状态分叉）——必须给出权威触发规则或修复方案 |
 
 11. **实现期需核对**：`CharacterEnemy.SetHealthPoint`/`BreakEnemyCurrentHealthBar` 内直接调 `CheckDeath()`（门控覆盖各 `CheckDeath` 实现 + `CommandEnemyDeath` 构造）；`EnemyPerish`/`DeathLogic` 的副作用只在权威放行后跑一次；`_pendingHpOps` 暂存回放后的 `CheckDeathIfDead` 同样服从放行条件；`EnemyBlankLayer.CheckDeath`（不调 base、直接 `new CommandEnemyDeath`）与 `EnemySkeleton.CheckDeath`（仅 NoHead 调 base）必须被第一层/第二层覆盖；`SummonBase` 分类。
 
-### 6.6 收到全量快照（`EnemyStateAction` 或 `HpSnapshot`）
-1. 若 `snap.HpEpoch != 当前 epoch` → 换遭遇：清空该 epoch 全部 `pending`、`commitBuffer`、`appliedRev`、`authorityHpDead`、`deathReleased`、`deathCompleted`，以快照建立 `authHp`/`appliedRev`（`HpRev`）；若快照显示某怪全段 0 → `authorityHpDead=true`（待 `pending.Count==0` 后由放行条件启动死亡链一次）。
+### 6.6 收到全量快照（`EnemyStateAction` 或 `HpSnapshot`，v6）
+1. 若 `snap.HpEpoch != 当前 epoch` → 换遭遇：清空该 epoch 全部 `pending`、`commitBuffer`、`appliedRev`、`authorityHpDead`、`deathReleased`、`deathCompleted`、`deathCommitted`，以快照建立 `authHp`/`appliedRev`（`HpRev`）；若快照显示某怪全段 0 → `authorityHpDead=true`（待 `pending.Count==0` 后由放行条件启动死亡链一次）。
 2. 同 epoch：对每只怪
    - 若 `snap.HpRev[e] < appliedRev[e]` → **跳过该怪的 HP 部分**（本机已有更新增量），但**意图/特殊状态仍按原判据应用**（§7）。
-   - 否则 `authHp[e] = snap 段值`、`appliedRev[e] = snap.HpRev[e]`；丢弃 `commitBuffer` 中 `≤ HpRev` 的项；若全段 0 → `authorityHpDead[e]=true`（同样需 `pending[e].Count==0` 才放行，见 §6.5）；若 >0 → `authorityHpDead[e]=false`（撤销待死亡）。
-3. **Pending 是否已被快照包含**：用快照的 `PeerWatermark[peer][enemy]`：对本机 peer，移除该怪所有 `Seq <= watermark` 的 Pending；其余 Pending 保留，重放到 `authHp` 上，静默写回差异；随后按 §6.5 重算放行条件（`authorityHpDead && pending[e].Count==0 && !deathReleased`）。
-4. `HpSnapshot`（单怪）：只按该怪的 `Watermark`/`TerminatedOpIds` 清理该怪 Pending，**不影响其他敌人**。
+   - 否则 `authHp[e] = snap 段值`、`appliedRev[e] = snap.HpRev[e]`；丢弃 `commitBuffer` 中 `≤ HpRev` 的项；若全段 0 → `authorityHpDead[e]=true`（同样需 `pending[e].Count==0` 才放行，见 §6.5）；若 >0 → 保持/更新 `authorityHpDead[e]=false`（仅在未 `deathCommitted` 时）。
+3. **Pending 是否已被快照包含**：用快照的 `PeerWatermark[peer][enemy]`：对本机 peer，移除该怪所有 `Seq <= watermark` 的 Pending；其余 Pending 保留，重放到 `authHp` 上，静默写回差异。
+4. **统一调用 `TryReleaseDeath(e)`**（GPT r54 §2）：水位线清理/快照重建都会减少 Pending，必须重评估放行条件。
+5. `HpSnapshot`（单怪）：只按该怪的 `Watermark`/`TerminatedOpIds` 清理该怪 Pending，**不影响其他敌人**；清理后同样调用 `TryReleaseDeath(该怪)`。
+6. 若快照带 `EnemyRosterRevision`：更新本地已知权威集合版本（见 §4.7 / §6.5 规则 7 的 `RequiredRosterRevision` 屏障）。
 
 ### 6.7 缺口与恢复（有限等待）
 - `commitBuffer` 上限（如每怪 16 条 / 全局 64 条）或缺口年龄上限（如 1.0s）→ 发 `HpSnapshotRequest`，期间该怪**冻结预测**（保留当前显示，不再重放新 commit，直到快照/缺口补齐）；不能无限等待。
@@ -352,7 +371,7 @@ Pending Local Operations ← 本机已执行、主机尚未终结的操作（按
 
 ---
 
-## 10. 已冻结的决策（按 GPT r49/r50/r51/r52 复审）
+## 10. 已冻结的决策（按 GPT r49–r54 复审）
 
 | # | 项 | 决策 |
 |---|---|---|
@@ -362,18 +381,39 @@ Pending Local Operations ← 本机已执行、主机尚未终结的操作（按
 | 4 | OpId | `(PeerId, PeerIncarnation, EnemyId, Seq)`；主机 `opLog` 去重 + `terminatedWatermark` 防重放；淘汰后回 `HpSnapshot` |
 | 5 | ContentVersion | **7 → 8**；第一阶段要求双方协议一致；`DICE_COOP_HPREV` 为主机决定的会话级模式 |
 | 6 | 快照 | `EnemyStateAction` 带 `HpEpoch`、每怪 `HpRev[]`、`PeerWatermark`、`EnemyRosterRevision`；**HpRev 只门控 HP**；`HpSnapshot` 独立用于单怪缺口恢复（只清该怪 Pending） |
-| 7 | 内部写入 | 缩放/初始化等所有改 HP 的主机内部写入纳入 revision（`HostInternalHpUpdate` → `HpCommit{Internal}`），HP 与 rev 同边界读；**死亡终态后拒绝恢复正数的内部写入** |
+| 7 | 内部写入 | 缩放/初始化等所有改 HP 的主机内部写入纳入 revision（`HostInternalHpUpdate` → `HpCommit{Internal}`），HP 与 rev 同边界读；**死亡终态后拒绝恢复正数的内部写入（在写入入口阻止，不先改游戏对象）** |
 | 8 | 缺口 | 有限缓冲；超限/超时请求 `HpSnapshotRequest`；不能无限等待 |
-| 9 | **Delta 重基**（r51） | **不默认接受**：`Set` 可重基；`DeltaBatch`（已结算差量）在 `BaseRev < hostNextRev` 时 **`HpReject(RebaseUnsafe)`**；`BaseRev == hostNextRev` 须校验 `From` 与权威段值；**`DamageIntent` 本期不实现、不预留半成品协议枚举值**（仅文档保留扩展说明） |
-| 10 | **死亡终态 DeathCommitted**（r53） | 同一 `(EncounterEpoch, EnemyId)` 内，主机正式提交全段归零即进入**不可逆死亡终态**；后续任何把 HP 恢复为正数的 Set/内部缩放写入一律 `HpReject(TargetAlreadyDead)`；旧 BaseRev 的 Set 不能绕过；**换 epoch 才重置死亡状态**；复活需独立语义（本期不做）。主机接收顺序决定并发先后 |
-| 11 | **死亡状态机**（r52/r53） | 三状态：`authorityHpDead`（主机确认权威 HP 全段归零，DeathCommitted 后单调 true）/ `deathReleased`（满足放行条件并已启动本地死亡链，**只由第二层 `CommandEnemyDeath` 构造 prefix 原子置位一次**，epoch 内单调不复位）/ `deathCompleted`（本地死亡生命周期完成：`EnemyPerish → DeathLogic → RemoveAllAbilities` 同步完成后置位，不等 1s 后 Destroy、不单凭 isDead）。**放行 = `authorityHpDead && pending[e].Count == 0 && !deathReleased`**；有 Pending 先等终结；收到零血 Commit 只更新 `authorityHpDead` 并调用 `TryReleaseDeath`，**不直接触发死亡链** |
+| 9 | **Delta 重基**（r51） | **不默认接受**：`Set` 可重基；`DeltaBatch`（已结算差量）在 `BaseRev < hostNextRev` 时 **`HpReject(RebaseUnsafe)`**；`BaseRev == hostNextRev` 须校验 `From` 与权威段值；**`DamageIntent` 本期不实现、不预留半成品协议枚举值** |
+| 10 | **死亡终态 DeathCommitted**（r53） | 同一 `(EncounterEpoch, EnemyId)` 内，主机正式提交全段归零即**不可逆**；后续恢复正数的 Set/内部写入 → `HpReject(TargetAlreadyDead)`，旧 BaseRev 不能绕过；换 epoch 才重置；**主机本地也遵守**（§4.3：主机 `TakeDamage → CheckDeath → CommandEnemyDeath` 同样先被拦，提交 `HpCommit{DeathCommitted=1}` 并 `TryReleaseDeath` 后才放行） |
+| 11 | **死亡状态机**（r52/r53/r54） | 三状态：`authorityHpDead` / `deathReleased` / `deathCompleted`；**放行 = `authorityHpDead && pending[e].Count == 0 && !deathReleased`**；**所有减少 Pending 的路径（Commit、HpReject、快照水位线清理、opLog 淘汰回 HpSnapshot）清理后统一调用 `TryReleaseDeath(enemyId)`**；`TryReleaseDeath` 只重评估，`deathReleased=true` 只由第二层 `CommandEnemyDeath` 构造 prefix 原子置位；收到零血 Commit 只更新 `authorityHpDead` + `TryReleaseDeath`，不直接触发死亡链 |
 | 12 | **CheckDeath 三层门控**（r52） | 第一层：运行时盘点所有 `CharacterEnemy` 子类声明的 `CheckDeath` 并逐个 prefix（已知 `EnemySkeleton`/`EnemyBlankLayer`；`SummonBase` 需分类）；prefix 只判断不置位。第二层：`CommandEnemyDeath` 构造入口最终门控并**原子取得一次性放行权**（只有这里置 `deathReleased=true`）。第三层：`(EncounterEpoch, EnemyId)` 幂等 |
-| 13 | **胜利判定**（r52/r53） | `WinPrefix`（`BattleAbort.cs` 233）为**最终权威门控**；`CheckWinOrLose` 只防过早反复发起；`CommandBattleOver(true)` 其他直接构造路径也须经过同一门控，并检查到达 `BattleManager.Win()` 前的其他不可逆副作用。放行需：**A** 权威 HP/有效敌人集合条件（死亡 `authorityHpDead` 或主机确认的非死亡离场——**依据 `EnemyRosterRevision` 权威集合版本**，不能靠客户端自己观察怪消失；不机械要求每只怪 `authorityHpDead`）；**B** 本地死亡生命周期 `deathCompleted` + 无可能改变胜负的未终结 Pending |
-| 14 | **表现分层**（r52/r53） | 接受 HP/血条一次**回跳**，不做不可逆表现回滚；普通受击反馈可播、Reject 不强制撤销；HP/血条静默恢复权威值；纯视觉破段可先播、不要求反向播放；逻辑性破段副作用/死亡动画/死亡链/胜利结算乐观阶段不启动；**共享游戏逻辑副作用**（`TriggerManager`/`CharacterLoseLife`/能力意图等由本地 `TakeDamage` 触发）实现前逐项核实，不自动回滚，必须保证拒绝旧 Delta 不留下无法修复的非 HP 状态差异 |
+| 13 | **胜利判定**（r52/r53/r54） | `WinPrefix` 为**最终权威门控**；`CheckWinOrLose` 只防过早反复发起；`CommandBattleOver(true)` 其他直接构造路径也须经过同一门控，并检查到达 `Win()` 前的其他不可逆副作用。放行需：**A** 权威 HP/有效敌人集合条件（`authorityHpDead` 或主机确认非死亡离场）；**`RequiredRosterRevision` 最终版本屏障**——主机决定战斗结束时生成权威胜利确认（带 `EncounterEpoch` + `RequiredRosterRevision`），客户端只有收到的权威集合版本达到该要求才放行，**不能仅比较客户端已知最新版本**；**B** `deathCompleted` + 无可能改变胜负的未终结 Pending |
+| 14 | **表现分层**（r52/r53/r54） | 接受 HP/血条一次**回跳**，不做不可逆表现回滚；普通受击反馈可播、Reject 不强制撤销；HP/血条静默恢复权威值；纯视觉破段可先播、不要求反向播放；逻辑性破段副作用/死亡动画/死亡链/胜利结算乐观阶段不启动；**共享游戏逻辑副作用（`TriggerManager`/`CharacterLoseLife`/能力意图/死亡计数等）为实现验收门槛**：逐项追踪，发现 Reject 后无法恢复的共享副作用不得当偶发视觉差异接受 |
 | 15 | **水位线/重连**（r51） | `Seq` 按 (peer, enemy) 连续、只对实际发出 HP 操作递增；`terminatedWatermark` 含 HpCommit 与 HpReject；`PeerIncarnation` 防重连 OpId 冲突；opLog 淘汰后按 watermark 禁止重放、回 `HpSnapshot` |
 | 16 | **NetMsg / HpSnapshot**（r51） | `NetMsg` 35 `ClientHpOp`、36 `HpCommit`、37 `HpReject`、38 `HpSnapshotRequest`、39 `HpSnapshot`（当前 35–39 空闲）；`HpSnapshot` 独立、不复用 `EnemyStateAction`，只清单怪 Pending |
+| 17 | **实现顺序**（r54） | 先做**独立 Core 状态机测试**（全段归零 → 跨客户端在途 Set → Reject → Pending 清空 → 死亡放行 → 死亡完成 → 胜利确认），再接入 Unity/Harmony 与双开实机；`Reject` 后共享副作用为验收门槛 |
 
-## 11. 实现期验证项（设计已定稿，进入 `sync/hp-revision` 后逐项核实）
+## 11. 实现期验证项 / 验收门槛（设计已定稿，进入 `sync/hp-revision` 后逐项核实）
+
+1. **`PeerWatermark` 数据量**：每 peer 每怪一个 int；全量快照 N peer × M 怪的矩阵是否过大（可只带本机 peer 的 + 每怪汇总，或 `HpSnapshot` 按需）。
+2. **主机 `authHp` 与游戏对象**：主机本地 `TakeDamage` 直接改游戏对象；`authHp` 是镜像还是实时读？内部缩放 `HostInternalHpUpdate` 与游戏写血的一致性边界（HP 与 `HpRev` 同边界读）；**死亡终态后主机本地正数 Set/内部写入必须在写入入口阻止**（§4.3/§4.4）。
+3. **回退开关与 ContentVersion 8**：`DICE_COOP_HPREV=0` 是否仍要求 ContentVersion 8（建议是，握手版本与模式分离）。
+4. **`PeerIncarnation` 的分配/持久化**：主机分配（`SessionInfo`）还是客户端随机；重连同一进程是否复用；`opLog`/watermark 按 incarnation 隔离存储。
+5. **CheckDeath override 运行时盘点**：以运行时反射扫描 `CharacterEnemy` 子类声明 `CheckDeath` 的类型（已知 `EnemySkeleton`、`EnemyBlankLayer`；后者不调 base、直接 `new CommandEnemyDeath`）；**`SummonBase` 分类**：是否参与当前战斗的敌人集合/死亡结算/胜利判定——参与则纳入门控与生命周期跟踪，不参与则明确排除。
+6. **`deathCompleted` 实际完成钩子**：按反编译，`EnemyDieStart` 内 `EnemyPerish → DeathLogic → _dieMmfPlayer → RemoveAllAbilities` 同步完成后才 `await Delay(1000)` → Destroy；实现时以 `RemoveAllAbilities()` 返回（或 `DeathLogic`/`RemoveAllAbilities` postfix 组合）为完成点；**若某个 `DeathLogic` override 有异步或提前返回路径，不能仅凭 `RemoveAllAbilities` postfix 就认定死亡流程一定完成**——以实际完成点为准。
+7. **`WinPrefix` 与 `CheckWinOrLose` 分工**：`CheckWinOrLose` 只防过早反复发起；**检查 `CommandBattleOver(true)` 在到达 `BattleManager.Win()` 之前有没有其他不可逆副作用**（命令队列/玩家状态/战斗状态），不能只挡最后 `Win()`；`RequiredRosterRevision` 最终版本屏障（客户端收到权威胜利确认且其集合版本达到要求才放行）。
+8. **Reject 后共享游戏逻辑副作用——实现验收门槛（GPT r54 §5，不是清单即结）**：本地 `TakeDamage` 已触发 `TriggerManager`（`CharacterLoseLife`/`DamageBeenDealt` 等）、能力/意图变更、死亡计数等；实现期逐个追踪并验证：
+
+   | 类型 | 处理原则 |
+   |---|---|
+   | 本地动画、伤害数字 | 可以保留 |
+   | HP、血条 | 按权威状态静默恢复 |
+   | 已经同步的根操作副作用 | 确认各端是否只执行一次 |
+   | 能力、意图、死亡计数等共享状态 | 验证拒绝后不会留下分叉 |
+   | 依赖 HP 归零触发的副作用 | 必须服从权威死亡终态 |
+
+   特别是 `HpReject(TargetAlreadyDead)`：若客户端已在本地执行了某些依赖死亡或破段的逻辑，这些行为必须有明确的权威触发规则。**若发现某个共享副作用在 Reject 后无法恢复，不能简单接受为「偶发视觉差异」**——必须给出权威触发规则或修复方案（不要求本期实现 DamageIntent）。
+
 
 1. **`PeerWatermark` 数据量**：每 peer 每怪一个 int；全量快照 N peer × M 怪的矩阵是否过大（可只带本机 peer 的 + 每怪汇总，或 `HpSnapshot` 按需）。
 2. **主机 `authHp` 与游戏对象**：主机本地 `TakeDamage` 直接改游戏对象；`authHp` 是镜像还是实时读？内部缩放 `HostInternalHpUpdate` 与游戏写血的一致性边界（HP 与 `HpRev` 同边界读）。
@@ -385,6 +425,32 @@ Pending Local Operations ← 本机已执行、主机尚未终结的操作（按
 8. **`HpReject(RebaseUnsafe/TargetAlreadyDead)` 后共享逻辑副作用核查**：本地 `TakeDamage` 已触发 `TriggerManager`（`CharacterLoseLife`/`DamageBeenDealt` 等）、能力/意图变更等；逐项分类——哪些纯本地展示、哪些改变共享状态、哪些依赖原版命令同步不会因 HP 请求被拒而重复/分叉；确保拒绝旧 Delta/死亡终态拒收后不留下无法修复的非 HP 状态差异（不要求本期实现 DamageIntent）。
 
 ## 12. 测试计划（实现期）
+
+**优先：独立 Core 状态机测试（无 Unity，GPT r54 建议——先于网络消息与 Harmony）**
+一条完整路径：全段归零 → 跨客户端在途 Set → Reject → Pending 清空 → 死亡放行 → 死亡完成 → 胜利确认。
+- 主机提交全段 0 → `deathCommitted=true`；B 的在途 Set 7 抵达 → `HpReject(TargetAlreadyDead)`；B 的 Pending 清空后 `TryReleaseDeath` 重评估；C（无 Pending）在收到全段 0 Commit 后 `TryReleaseDeath` → 第二层 `CommandEnemyDeath` prefix 原子置 `deathReleased=true` 一次；`deathCompleted` 在 `RemoveAllAbilities` 之后置位；`WinPrefix` 在 `RequiredRosterRevision` 满足 + `deathCompleted` 后放行。
+- 主机本地同走终态：主机 `TakeDamage` 零血时 `CheckDeath` 被拦，提交 `HpCommit{DeathCommitted=1}` 并 `TryReleaseDeath` 后才启动本地死亡链；终态后主机正数 Set/内部写入在入口被阻止。
+- 所有 Pending 终结路径（Commit / HpReject / 快照水位线清理 / opLog 淘汰回 `HpSnapshot`）后都调用 `TryReleaseDeath`；有 Pending 时全段 0 只置 `authorityHpDead` 不放行。
+- `deathReleased` 只由第二层原子置位一次；`deathReleased`/`deathCompleted` epoch 内单调；幂等（多周期 `LogicTickEvent`/多 commit/重复快照只放行一次）。
+- `RequiredRosterRevision` 屏障：客户端已知 rosterRev=8 但主机已到 9 → 未收到权威胜利确认（RequiredRosterRevision=9）前不得放行 `WinPrefix`；收到并达到后才放行。
+- 乐观归零：`authorityHpDead=false` → `CheckDeath`/`CommandEnemyDeath`/`Win` 均被拦；`HpReject` 后回滚不触发死亡。
+
+**Core 层单测（其余）**
+- revision 比较/缓冲：乱序 `HpCommit` 按 `Rev` 重排；缺口上限触发 snapshot 请求。
+- Pending 层状态机：本地 Set + 他人 Delta 并发（GPT 例子 10→7、Δ3→7、最终 7/7）；本地 Delta + 他人 Set；连续两次相同 Δ3（OpId 区分）；重发同一 OpId（去重）；拒绝后 Pending 回滚。
+- **Delta 重基分类**：`BaseRev < hostNextRev` 的 `DeltaBatch` → `HpReject(RebaseUnsafe)`，客户端回滚到 `[0,5]`；`BaseRev == hostNextRev` 但 `From` 不符 → `HpReject(StaleBase)`；`Set` 可重基；`DamageIntent` 不在本期协议枚举中。
+- `PeerWatermark`：`Seq` 连续（无空洞）；`HpReject` 也推进水位线；`HpSnapshot` 只清该怪 Pending；opLog 淘汰后 `Seq <= watermark` 不重放、回 `HpSnapshot`。
+- `EncounterEpoch` / `PeerIncarnation`：旧 epoch / 旧 incarnation 请求被拒；换 epoch 清 pending、`deathCommitted`、`authorityHpDead`、`deathReleased`、`deathCompleted`。
+- 内部缩放 bump rev：`HostInternalHpUpdate` 后 `HpRev` 递增、`HpCommit{Internal}` 可被客户端应用；死亡终态后拒绝恢复正数。
+
+**双开实机（独立同步分支 `sync/hp-revision`，不混诊断线）**
+1. 复现 r45 @#8 场景（全量快照与在途 Δ 批交错）→ 验证不再出现 7/60 vs 10/60。
+2. 双人同时出牌（Set 与 Delta 交错）、回血、分段归零、死亡边界（乐观归零被 reject 后回血、权威归零后只死一次、Set 7 与全段 0 并发不误放行死亡、死亡终态后 Set 被拒）。
+3. 网络抖动/重发/重连：OpId 去重、缺口快照请求、PeerIncarnation。
+4. 完整对局回归：`状态不一致=0/分叉=0`、`unscoped_shared_write=0`、UniTask/choose-session 不回归。
+5. 回退开关：`DICE_COOP_HPREV=0` 两端回旧行为仍可联机；一端开一端关 → 握手拒绝。
+6. **共享副作用验收**：按 §11 第 8 项逐项核对 Reject 后 `TriggerManager`/`CharacterLoseLife`/能力意图/死亡计数是否分叉。
+
 
 **Core 层单测（无 Unity）**
 - revision 比较/缓冲：乱序 `HpCommit` 按 `Rev` 重排；缺口上限触发 snapshot 请求。
@@ -414,11 +480,11 @@ Pending Local Operations ← 本机已执行、主机尚未终结的操作（按
 
 ## 13. 下一步
 
-1. 对 v5 做短复审（`DeathCommitted` 终态、`EnemyRosterRevision`、`deathCompleted` 完成点、第二层一次性放行权、Reject 后共享副作用核查项）。
-2. 通过后新开独立同步分支 `sync/hp-revision`（从 main 切出，不混诊断线）做最小实现：`EncounterEpoch` + 每怪 `hostNextRev` + `ClientHpOp`/`HpCommit`/`HpReject` + Pending 层 + Delta 重基分类 + `DeathCommitted` 终态 + 死亡状态机/三层门控 + `EnemyRosterRevision` + 快照字段 + `HostInternalHpUpdate` + `ContentVersion 8`。
-3. 先跑 Core 单测（§12），再双开验证 r45 @#8 场景与死亡边界；实现测试中继续验证 §11 实现期问题（水位线快照规模、主机 `authHp` 镜像边界、回退模式）。
+1. 新开独立同步分支 `sync/hp-revision`（从 main 切出，不混诊断线）做最小实现：`EncounterEpoch` + 每怪 `hostNextRev` + `ClientHpOp`/`HpCommit`/`HpReject` + Pending 层 + Delta 重基分类 + `DeathCommitted` 终态 + 死亡状态机/三层门控 + `EnemyRosterRevision`/`RequiredRosterRevision` + 快照字段 + `HostInternalHpUpdate` + `ContentVersion 8`。
+2. **先做独立 Core 状态机测试**（§12 第一段：全段归零 → 跨客户端在途 Set → Reject → Pending 清空 → 死亡放行 → 死亡完成 → 胜利确认），把这条完整路径先跑通；随后再接入 Unity/Harmony 与双开实机。
+3. 双开验证 r45 @#8 场景与死亡边界；实现测试中继续验证 §11 实现期问题（水位线快照规模、主机 `authHp` 镜像边界、回退模式、CheckDeath override 运行时盘点、`SummonBase` 分类、共享副作用验收门槛）。
 4. 诊断线保持不动；`ResolutionTrace` 最多在既有 `hp_event_*` 行加 `rev=`（不新增挂点）。
 
 ---
-*v5 只做设计：r53 未改任何代码、未新增挂点（173）、未改同步行为、未改 UniTask 模型；zip 仍为 r31。*
+*v6 只做设计：r54 未改任何代码、未新增挂点（173）、未改同步行为、未改 UniTask 模型；zip 仍为 r31。*
 

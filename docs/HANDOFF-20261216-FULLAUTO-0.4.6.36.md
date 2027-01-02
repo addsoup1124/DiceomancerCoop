@@ -6,7 +6,9 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **940,544 B / SHA256 `498923EEDAD1139E73E989E34A1DA5BCEB660F8ACB784347B0697E47CDC1509C`**（r48 诊断构建，**r49–r52 未改代码**；见 §38–§41 与 `docs/HP-REVISION-PROTOCOL-DESIGN.md`；**141 tests passed**）
+- 当前最新源码构建：`DiceomancerCoop.dll` **940,544 B / SHA256 `498923EEDAD1139E73E989E34A1DA5BCEB660F8ACB784347B0697E47CDC1509C`**（r48 诊断构建，**r49–r54 未改代码**；见 §38–§43 与 `docs/HP-REVISION-PROTOCOL-DESIGN.md`；**141 tests passed**）
+  - r54（**不改代码、不新增挂点、不改同步、不动诊断线与同步分支**）：HP revision 协议设计稿 **v6**（`docs/HP-REVISION-PROTOCOL-DESIGN.md`）——按 GPT 对 v5 的复审：**① 主机本地死亡链同样遵守 `DeathCommitted`**（主机本地 `TakeDamage → CheckDeath → CommandEnemyDeath` 在正式提交 `HpCommit{DeathCommitted=1}` 前也被拦；提交后本机更新 `deathCommitted`/`authorityHpDead` 并 `TryReleaseDeath`；终态后主机正数 Set/内部写入在写入入口阻止，不先改游戏对象）；**② 所有减少 Pending 的路径统一调用 `TryReleaseDeath`**（Commit、HpReject、快照/`HpSnapshot` 水位线清理、opLog 淘汰回 `HpSnapshot`）；`TryReleaseDeath` 只重评估，`deathReleased=true` 仍只由第二层 `CommandEnemyDeath` 构造 prefix 原子置位；**③ `RequiredRosterRevision` 最终版本屏障**（主机决定战斗结束时生成权威胜利确认 `WinConfirm` 带 `EncounterEpoch`+`RequiredRosterRevision`；客户端只有收到的权威集合版本达到该要求且 `deathCompleted`/Pending 满足才放行 `WinPrefix`，不能只比较客户端已知最新版本）；**④ `deathCompleted` 若 `DeathLogic` override 异步/提前返回以实际完成点为准**；**⑤ Reject 后共享逻辑副作用升级为实现验收门槛**（逐项追踪动画/伤害数字、HP 血条、根操作副作用、能力意图死亡计数、依赖归零的副作用；发现无法恢复不得当偶发视觉差异接受）；**⑥ 实现顺序：先做独立 Core 状态机测试**（全段归零 → 跨客户端在途 Set → Reject → Pending 清空 → 死亡放行 → 死亡完成 → 胜利确认），再接入 Unity/Harmony 与双开实机。
+  - r54 未改：代码 0 改动、挂点仍 173、二进制仍 r48 `498923EE…`、zip 仍 r31；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）未动；BattleScope 竞态未修；未冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；下一步：新开独立同步分支 `sync/hp-revision`，从 Core 状态机测试做起。
   - r53（**不改代码、不新增挂点、不改同步、不动诊断线与同步分支**）：HP revision 协议设计稿 **v5**（`docs/HP-REVISION-PROTOCOL-DESIGN.md`）——按 GPT 对 v4 的复审：**① 死亡终态 `DeathCommitted`**（同一 `(EncounterEpoch, EnemyId)` 内主机正式提交全段归零即不可逆；后续任何恢复正数的 Set/内部写入 → `HpReject(TargetAlreadyDead)`，旧 BaseRev 不能绕过；换 epoch 才重置；主机接收顺序决定并发先后；解决「C 因全段 0 启动死亡链、B 在途 Set 7 又被接受」）；**② 第二层 `CommandEnemyDeath` 构造 prefix 原子置 `deathReleased` 一次**（第一层只判断不置位；`deathReleased`/`deathCompleted` epoch 内单调不复位）；**③ `deathCompleted` 实际完成点**（`EnemyPerish → DeathLogic → _dieMmfPlayer → RemoveAllAbilities` 同步完成后置位，不等 1s 后 Destroy、不单凭 `isDead=true`）；**④ `EnemyRosterRevision`**（权威有效敌人集合版本，主机 bump 带 epoch 下发；`WinPrefix` A 条件依据权威集合版本而非客户端观察；检查 `CommandBattleOver(true)` 到 `Win()` 前的其他不可逆副作用）；**⑤ Reject 后共享逻辑副作用核查项**（`TriggerManager`/`CharacterLoseLife`/能力意图等，实现前逐项分类）；**⑥ §6.2 更正**：收到零血 Commit 只更新 `authorityHpDead` 并调用 `TryReleaseDeath`，不直接触发死亡链。
   - r53 未改：代码 0 改动、挂点仍 173、二进制仍 r48 `498923EE…`、zip 仍 r31；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）未动；BattleScope 竞态未修；未冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；下一步：v5 短复审 → 通过后新开 `sync/hp-revision` 最小实现。
   - r52（**不改代码、不新增挂点、不改同步、不动诊断线与同步分支**）：HP revision 协议设计稿 **v4**（`docs/HP-REVISION-PROTOCOL-DESIGN.md`）——按 GPT 对 v3 的复审：**① 死亡状态机三状态拆分**（`authorityHpDead` 主机确认权威 HP 全段归零 / `deathReleased` 满足放行条件并已启动本地死亡链 / `deathCompleted` 本地死亡生命周期完成；**放行 = `authorityHpDead && pending[e].Count == 0 && !deathReleased`**，有 Pending 先等终结、权威恢复 >0 撤销待死亡）；**② CheckDeath 三层门控**（核实反编译：`EnemySkeleton.CheckDeath` 仅 NoHead 调 base、`EnemyBlankLayer.CheckDeath` 直接 `new CommandEnemyDeath` 不调 base → 只 patch 基类会漏；第一层运行时盘点所有 `CheckDeath` override 逐个 prefix、第二层 `CommandEnemyDeath` 构造最终门控、第三层按 `(epoch,enemyId)` 幂等）；**③ 胜利判定**（`WinPrefix` 为最终权威门控、`CheckWinOrLose` 只防过早反复发起；放行 = A 权威 HP/有效敌人集合条件（含逃离/移除/召唤物清理等非死亡离场，不机械要求 `authorityHpDead`）+ B 本地死亡生命周期 `deathCompleted`（不依赖 Destroy）+ 无未终结 Pending）；**④ Reject 后表现分层**（接受 HP/血条一次回跳、不做不可逆回滚；纯视觉破段可先播、逻辑性破段副作用须权威确认；死亡链/胜利结算乐观阶段不启动）；**⑤ `DamageIntent` 本期不实现、不预留半成品协议枚举值**。
@@ -1771,4 +1773,33 @@ r45 最终版 @#8（A 本地 7/60 vs 对方 10/60）时间线（A=房主、B=客
 ### 42.6 未改 / 限制
 - 代码 0 改动、挂点仍 173、zip 仍 r31、二进制仍 r48 `498923EE…`；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）均未动。
 - v5 仍为设计稿：§11 为实现期验证项；§12 测试计划补死亡终态/跨客户端竞态/`EnemyRosterRevision` 用例；下一步：v5 短复审 → 通过后新开 `sync/hp-revision` 最小实现。
+
+
+## 43. 第 54 轮（2027-01-03）：HP revision 协议设计稿 v6（主机本地同走终态、TryReleaseDeath 统一入口、RequiredRosterRevision 屏障、共享副作用验收门槛）（r54，只设计不改代码）
+
+> r54 **不改任何代码、不新增挂点（仍 173 个）、不改同步行为、不动诊断主线和 `sync/enemysync-scaling-fix` 分支**。不启动 Ticket、不做正式 ResolutionGroup。
+
+### 43.1 主机本地死亡链同样遵守 `DeathCommitted`（GPT r54 §1）
+- 主机本地原版 `TakeDamage → … → CheckDeath → CommandEnemyDeath` 与客户端走同一套三层门控；在主机正式提交 `HpCommit{DeathCommitted=1}` 前也被拦。
+- 主机本地零血时：先提交 `deathCommitted=true`/`authorityHpDead=true`（广播 `HpCommit{DeathCommitted=1}`），再本机 `TryReleaseDeath`；第二层 `CommandEnemyDeath` 构造 prefix 取得一次性放行权后才启动本地死亡链。
+- 主机死亡终态后，本机任何正数 Set/内部写入（`HostInternalHpUpdate`）**在写入入口阻止**（不调用 `SetSectionValue` 或可靠恢复权威零血），不能「先改游戏对象再只拒绝广播」。
+
+### 43.2 所有 Pending 终结路径统一调用 `TryReleaseDeath`（GPT r54 §2）
+- §6.2 Commit、§6.3 HpReject、§6.6 快照/`HpSnapshot` 水位线清理、opLog 淘汰回 `HpSnapshot` 后的清理——清理后都调用 `TryReleaseDeath(enemyId)`。
+- `TryReleaseDeath` 只做安全条件重评估（`authorityHpDead && pending[e].Count==0 && !deathReleased`）；**真正 `deathReleased=true` 仍只由第二层 `CommandEnemyDeath` 构造 prefix 原子置位**。
+
+### 43.3 `RequiredRosterRevision` 最终版本屏障（GPT r54 §3）
+- 主机决定战斗结束时生成**权威胜利确认**（`WinConfirm`，带 `EncounterEpoch` + `RequiredRosterRevision`）；客户端只有收到的权威集合版本达到该要求，且本地 `deathCompleted`/Pending 条件满足，才放行 `WinPrefix`；**不能仅凭 `rosterRev >= 本地已知` 通过**。
+- `CommandBattleOver(true)` 到 `BattleManager.Win()` 前的其他不可逆副作用检查保持。
+
+### 43.4 `deathCompleted` 与共享副作用验收门槛（GPT r54 §4/§5）
+- `deathCompleted` 在 `RemoveAllAbilities()` 之后置位；**若 `DeathLogic` override 异步/提前返回，以实际完成点为准**（不能仅凭 postfix 认定完成）。
+- Reject 后共享逻辑副作用升级为**实现验收门槛**（§11 第 8 项 + 表）：逐项追踪动画/伤害数字、HP 血条、根操作副作用、能力/意图/死亡计数、依赖归零的副作用；`HpReject(TargetAlreadyDead)` 后若客户端已执行依赖死亡/破段的逻辑必须有权威触发规则；**发现无法恢复的共享副作用不得当偶发视觉差异接受**。
+
+### 43.5 实现顺序（GPT r54 建议）
+- **先做独立 Core 状态机测试**（全段归零 → 跨客户端在途 Set → Reject → Pending 清空 → 死亡放行 → 死亡完成 → 胜利确认），再接入 Unity/Harmony 与双开实机。
+
+### 43.6 未改 / 限制
+- 代码 0 改动、挂点仍 173、zip 仍 r31、二进制仍 r48 `498923EE…`；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）均未动。
+- v6 仍为设计稿（可进入 `sync/hp-revision` 最小实现）；§11 为实现期验证项/验收门槛；§12 测试计划以 Core 状态机测试优先；下一步：新开独立同步分支 `sync/hp-revision` 从 Core 状态机测试做起。
 

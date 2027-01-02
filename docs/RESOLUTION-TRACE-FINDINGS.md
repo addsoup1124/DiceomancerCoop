@@ -1304,3 +1304,40 @@ r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 1
 - v5 仍为设计稿：§11 为实现期验证项；§12 测试计划补死亡终态/跨客户端竞态/`EnemyRosterRevision` 用例；下一步：v5 短复审 → 通过后新开 `sync/hp-revision` 最小实现。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。
 
+
+---
+
+# 第二十二次记录（r54，2027-01-03）：HP revision 协议设计稿 v6（主机本地死亡链同走终态、所有 Pending 终结路径统一 TryReleaseDeath、RequiredRosterRevision 最终版本屏障、共享副作用验收门槛）；只设计、不改代码
+
+**范围**：按 GPT 对 v5 的复审，r54 **不改任何代码、不新增挂点（仍 173 个）、不改同步行为、不动诊断主线和 `sync/enemysync-scaling-fix` 分支**；只把 `docs/HP-REVISION-PROTOCOL-DESIGN.md` 从 v5 修订为 v6。
+
+## 1. 主机本地死亡链同样遵守 `DeathCommitted`（GPT r54 §1）
+- 主机本地原版 `TakeDamage → … → CheckDeath → CommandEnemyDeath` 与客户端走**同一套**三层门控；在主机正式提交死亡终态前，`CheckDeath`/`CommandEnemyDeath` 同样被拦。
+- 主机本地零血时：先由 `HpCommit` 提交路径置 `deathCommitted[enemyId]=true`、`authorityHpDead[enemyId]=true`（广播 `HpCommit{DeathCommitted=1}`），再本机调用 `TryReleaseDeath(enemyId)`；第二层 `CommandEnemyDeath` 构造 prefix 取得一次性放行权（`deathReleased=true`）后才启动本地死亡链。
+- 主机死亡终态后，本机任何正数 Set/内部写入（`HostInternalHpUpdate`）**在写入入口就阻止**（不调用 `SetSectionValue` 或可靠恢复权威零血），不能「先改游戏对象再只拒绝广播」。
+
+## 2. 所有 Pending 终结路径统一调用 `TryReleaseDeath`（GPT r54 §2）
+- §6.2 Commit、§6.3 HpReject、§6.6 快照/`HpSnapshot` 水位线清理、opLog 淘汰回 `HpSnapshot` 后的清理——**清理后都调用 `TryReleaseDeath(enemyId)`**。
+- `TryReleaseDeath` 只做一次安全的条件重评估（`authorityHpDead && pending[e].Count==0 && !deathReleased` → 触发一次 `CheckDeath` 调用）；**真正 `deathReleased=true` 仍只由第二层 `CommandEnemyDeath` 构造 prefix 原子置位**（避免两处各自改状态）。
+- §6.3 补：`HpReject` 也是 Pending 终结路径；`HpReject(TargetAlreadyDead)` 后按 5 重评估，本机不再保留会恢复正数的 Pending。
+
+## 3. `RequiredRosterRevision` 最终版本屏障（GPT r54 §3）
+- 客户端「已知最新 `EnemyRosterRevision`」不等于「主机当前最新」：主机决定战斗结束时生成**权威胜利确认**（`WinConfirm`，带 `EncounterEpoch` + **`RequiredRosterRevision`**；可随 `HpCommit`/全量快照携带，或独立小消息）。
+- 客户端**只有收到的权威集合版本达到 `RequiredRosterRevision`**，且本地 `deathCompleted`/Pending 条件满足，才放行 `WinPrefix`；**不能仅凭 `rosterRev >= 本地已知` 通过**（客户端可能还没收到主机后续的 revision 9 逃离事件）。
+- `CommandBattleOver(true)` 到 `BattleManager.Win()` 之前的其他不可逆副作用检查保持。
+
+## 4. `deathCompleted` 完成点（GPT r54 §4）
+- `RemoveAllAbilities()` 之后置位（不等 1s 后 Destroy、不单凭 `isDead=true`）；**若某个 `DeathLogic` override 有异步或提前返回路径，不能仅凭 `RemoveAllAbilities` postfix 认定死亡流程完成**——以实际完成点为准。
+
+## 5. Reject 后共享游戏逻辑副作用——实现验收门槛（GPT r54 §5）
+- 升级为**实现验收门槛**（不是清单即结）：逐项追踪本地动画/伤害数字（可保留）、HP/血条（静默恢复权威值）、已同步根操作副作用（确认各端只执行一次）、能力/意图/死亡计数等共享状态（验证拒绝后不分叉）、依赖 HP 归零触发的副作用（服从权威死亡终态）。
+- 特别是 `HpReject(TargetAlreadyDead)`：若客户端已执行依赖死亡/破段的逻辑，必须有明确权威触发规则；**发现 Reject 后无法恢复的共享副作用，不得当偶发视觉差异接受**（可能长期分叉）——必须给权威触发规则或修复方案。
+
+## 6. 实现顺序（GPT r54 建议）
+- **先做独立 Core 状态机测试**（全段归零 → 跨客户端在途 Set → Reject → Pending 清空 → 死亡放行 → 死亡完成 → 胜利确认），再接入 Unity/Harmony 与双开实机。
+
+## 7. 未改 / 限制
+- 代码 0 改动、挂点仍 173、zip 仍 r31、二进制仍 r48 `498923EE…`；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）均未动。
+- v6 仍为设计稿（可进入 `sync/hp-revision` 最小实现）；§11 为实现期验证项/验收门槛；§12 测试计划以 Core 状态机测试优先；下一步：新开 `sync/hp-revision` 从 Core 状态机测试做起。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。
+
