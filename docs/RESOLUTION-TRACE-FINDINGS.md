@@ -741,3 +741,84 @@ OperationScope #S44  (root=CommandCastCard(Strike), enc=5004#2)
 ## 结论
 - r41 完成 GPT 对 r40 复审的 P0/P1：UniTask Lease 改为真实终态追踪（`SetResult/SetException`，`unilease_terminal` 90/90 与 46/46，兜底 0，`cmd_terminal` 提前清理已删除）；choose-session 仅由 SubmitChangeRNumber 的 Lease 结束（`EndsChooseSession`，状态机按类型名+方法名识别，不再依赖 `d__61`）；`CurrentScopeForUniStart` 来源优先级与 `CurrentScopeForHp` 统一；`ScaleSections` 的 `FillSections` 回退分支纳入抑制。
 - 下一步 r42：补 GPT 点名的两个 UniTask 专项样本（同 Scope 并发两条 Damage 链；idle AdjustDamage 后再 scoped 调用），补 P1 覆盖（Running-at-cleanup、反制、GameOver 等），并继续把同步修复拆出独立提交。
+
+---
+
+# 第十次诊断（r42，2027-01-02 21:29–21:34）：UniTask 终态从「token 猜测」收紧为「最内层状态机帧」；欠账模型单测；EnemySync 修复独立分支
+
+**目的**：按 GPT 对 r41 的复审，不新增挂点，先处理终态归属精度：① 父 Damage 等待子 UniTask、子任务先完成时，r41 的 token 子串搜索会把子任务的 SetResult 误记为父 Damage 完成（P0）；② 同类型多 Lease 的欠账批量（P0，本轮以纯逻辑单测覆盖）；③ 检查 SuppressHpEvents 嵌套语义并把 EnemySync 修复拆成独立分支（P1）；④ 记录 r42 实机终态归因证据与未覆盖项。
+
+**构建**：插件 `851E1B82129572CA1E3442CA4BF8BA4D9B78999C3F2A55AA3C3B36DF9DE58927`（924,672 B；**173 个挂点，与 r41 相同，未新增**）→ 二版（加 `via` 字段与 `UniTaskLeaseDebt` 单测后重新编译）为最终部署版本 `B3061972BF23D3DBDD59CAA8B878A6569E7540D5F7CDCBA70E2D75209CFADA60`（925,184 B，173 个挂点）；Core `FB98BE83…` 未变。**r42 是行为改动 + 诊断一起**：新增 `UniTaskLeaseDebt.cs`（纯逻辑模型）、`OnUniTaskBuilderTerminal` 重写（r42a 原在 `ResolutionTrace.cs`）、`OnUniTaskCompleted` 的 `via` 标注、`UniTaskLeaseDebtModel` 在 6 处被调用；单测 **99 passed / 0 failed**（原 79 + 新增 20 个断言，见 §2）。
+
+## 1. r42a 终态归属修正（P0）
+
+**r41 的问题**（GPT 复审 §1）：`OnUniTaskBuilderTerminal` 用 `StackHint()` 里是否出现 `<DealDamage>d__` / `<AdjustDamage>d__` 的 token 子串来认定完成者。如果 `DealDamage.MoveNext` 正在等待一个内部子 UniTask，子任务先完成并调用自己的 `SetResult`，此时调用栈**仍包含** DealDamage 的状态机帧 → r41 会把子任务的完成误记为 DealDamage 完成。
+
+**r42 的判定**（`ResolutionTrace.cs` → `OnUniTaskBuilderTerminal`）：
+- 从调用栈最内层往上扫，跳过本插件与 `Cysharp.Threading.Tasks` 内部帧，找**第一个实现 `IAsyncStateMachine` 的声明类型**作为「最内层状态机」。
+- 若该类型的 `SmType` 在存活 UniLease 中（按实例类型或全名相同匹配）→ 认为就是该状态机完成，记欠账（`via=innermost_sm`）。
+- 若最内层**不是**被跟踪类型 → 视为子 / 无关 UniTask 的完成，**忽略**（记 `uniTermIgnored`）；若外层还有存活被跟踪 Damage 状态机帧，说明 r41 的 token 搜索会误记 → 记 `uniTermHazard` 并写 `unilease_terminal_reject`。
+- 极少数栈里找不到状态机帧的情况（例如 builder 被非状态机代码直接用）才退回 r41 的 token 搜索，并记 `uniTermFallback` + `unilease_terminal_fallback` 行（需复查）。
+- 每次完成在 `unilease_completion` 行多带 `via=innermost_sm|token_fallback`，可核对。
+
+**说明**：状态机仍是值类型，`MoveNext` 无法注入 `__instance`（HarmonyX `UpdateWrapper` IL 编译失败），builder 是结构体、类型级前缀拿不到实例。所以「最内层状态机帧」仍是**类型级**判定，不是实例级；它的正确性依据是「谁直接执行了 SetResult，谁的状态机帧就在最内层」，子任务完成时子任务的状态机帧在最内层——这正是 r41 缺的那一步。
+
+## 2. 完成欠账模型抽成纯类 + 单测（P0）
+
+`UniTaskLeaseDebt.cs`（新增，无 Unity 依赖）：`NoteCompletion(type, live)` / `DebtOf` / `Clear` / `Prune`。规则：同类型存活 N 个 Lease 时，收到一次该类型真实终态 → 欠账 +1；欠账 < N 不关闭任何 Lease；欠账 == N 批量关闭该类型全部存活 Lease 并清零；存活 ≤ 0 的完成忽略。r42 在 3 处关闭路径（`CloseUniLeasesForScope`、`NoteUniLeaseEnd`、批量收尾）后调用 `Prune`，避免兜底关闭后陈旧欠账让下一批同类型 Lease 被提前批量收尾。
+
+**单元测试**（`build/tests/0.4.6.34/Program.cs` 新增 6 个测试方法，共 26 个断言）：
+- 单 Lease：1 次完成即关闭；
+- 2 个同类型并发：第 1 次完成不关闭（欠账 1<2），第 2 次完成才批量关闭；
+- 类型隔离：A 类型欠账不影响 B，清 B 不动 A；
+- 迟到/重复终态：存活 0 的完成被忽略，不产生负欠账；
+- 兜底关闭后 Prune：旧欠账清零，新批次从 0 计，不会提前收尾；
+- 批量清空后：无陈旧类型，新批次 1/2 不提前关闭。
+
+**实机**：`uniPeak=1、uniOverlapEvents=0、uniDebtTypes=0` —— 同类型多 Lease 并发与欠账批量在本轮实机**未出现**，仅由纯逻辑单测覆盖（与 r41 同样要如实标注）。
+
+## 3. r42 实机（最终 `B3061972…`，21:29:42 启动、21:34:20 关闭，约 4.6 分钟）
+
+归档 `build/incoming/fullauto-0.4.6.36-20270102-2129-r42-final/`：
+- `A-host.log` 2,319,919 B SHA `1FF12D33…`；`B-client.log` 2,642,195 B SHA `F39EC0E5…`
+- 安装：173 个挂点（asyncVoid 34、调用点 34、UniTask 调用点 2、UniTask 终态 6、chooseSession 2），与 r41 相同，未新增。
+
+| 指标 | A(host) | B(client) |
+|---|---|---|
+| execute_start / finish_complete / finish_cancelled / win | 34 / 32 / 2 / 5 | 52 / 48 / 4 / 5 |
+| scope_begin / scope_close_ready | 148 / 144 | 185 / 181 |
+| async_void_begin / end | 209 / 209 | 192 / 192 |
+| async_lease_ambiguous | 345 | 214 |
+| unilease_begin / end | **89 / 89** | **73 / 73** |
+| true 终态（why=unilease_terminal:completed） | 89 | 73 |
+| via=innermost_sm | **89（全部）** | **73（全部）** |
+| unilease_completion：DealDamage / AdjustDamage | 59 / 30 | 37 / 36 |
+| uniTermIgnored / uniTermHazard / uniTermFallback | **2 / 0 / 0** | 0 / 0 / 0 |
+| uniPeak / uniOverlapEvents / uniDebtTypes | 1 / 0 / 0 | 1 / 0 / 0 |
+| choose_session_begin / end | 10 / 10 | 11 / 11 |
+| choose_session_end why | submit_completed:completed ×10 | submit_completed:completed ×11 |
+| hp_writer_open origin | uniTask:Damage 42、asyncVoid 11 | uniTask:Damage 52、asyncVoid 12 |
+| unscoped_shared_write | **0** | **0** |
+| 状态不一致 / 状态分叉 | 1 / 0 | 0 / 0 |
+| 结束时刻 | 21:34:20.656 | 21:34:20.658 |
+
+- **终态归因**：全部 `unilease_end` 的 `why` 为 `unilease_terminal:completed`；全部 `unilease_completion` 的 `via=innermost_sm`，**没有一条走 token fallback**（`uniTermFallback=0`）。A 端出现 2 次 `uniTermIgnored`（最内层不是被跟踪类型的完成被忽略），`uniTermHazard=0` —— 即本轮**没有出现**「外层仍有存活 Damage、内层子任务先完成」的误归属情形（即 GPT 说的 P0 场景本轮实机**没被触发**，修复靠代码 + 单测 + 计数器验证）。
+- A 1 次状态不一致（@#57，本地 103/150 vs 对方 106/150）：前后日志 `同场座位变化（0）` → `同场座位变化（0,1）` → `下一轮重发敌人全量`，属 r28–r31 `BattleScope` 同场心跳残余，**与 r42 改动无关**（r42 只改终态判定与单测，未触碰 HP 同步）。
+- 结束时 A/B 各有 4 个未关闭 Scope：`#S1/#S2/#S3`（unknown 菜单）+ 1 个战斗结束瞬间处于 `pendingAsyncVoid` 的 Scope（A `#S148`、B `#S185`，root `CommandStartBattlePhase`，收尾时还有在途命令）——结算瞬间的正常截断，非泄漏；两端 `staleScopes=0`。
+
+## 4. EnemySync 同步修复拆出（P1）
+
+- 新分支 `origin/sync/enemysync-scaling-fix`，提交 `b8799ae`，基线 `7649713`（r39 文档状态，r40 前），只改 `src/Diceomancer.Coop.Plugin/EnemySync.cs`（+35 / −11）；与 main 的 `EnemySync.cs` 完全一致，可独立 review / cherry-pick。
+- 审阅文档：`docs/SYNC-FIX-REVIEW.md`（改了什么、嵌套语义、复核清单）。
+- **`SuppressHpEvents` 是计数式**（`HpEventsSuppressed => _hpSuppress > 0`；`on ? ++ : --`），不是布尔；7 个调用点全部 `true … try { … } finally { false }` 配对；内层用 `needSuppress = !HpEventsSuppressed` 判断，嵌套不会误减外层。已知边界：若某路径 `true` 后未进 `try` 会泄漏计数，当前 7 处结构都保证配对；该语义目前只有代码审查结论，没有独立单测（EnemySync 依赖 Unity 对象）。
+
+## 5. 未覆盖 / 限制（如实）
+
+- **GPT 点名的 3 个 P0 场景本轮实机未出现**：`uniPeak=1、uniOverlapEvents=0、uniDebtTypes=0、uniTermHazard=0` —— 同 Scope 两条 Damage 链并发、同类型多 Lease 欠账批量、子 UniTask 先完成误归属均**未在实机触发**；前两者与后者均由代码审查 + 纯逻辑单测（欠账模型）+ 计数器（`uniTermIgnored/Hazard`）支持，没有实机样本。
+- **`SetException` 路径**仍未触发（`unilease_completion` 全部 `why=completed`）；**`FillSections`（`before==null`）** 分支仍未直接测到；`AdjustDamage` 由 idle 路径调用仍 `scope=unscoped startOrigin=idle:other`。
+- 未新增挂点、未冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；zip 仍为 r31。
+- 旧账：A 端 `BattleScope` 同场心跳导致状态不一致；重叠 async void 无实例身份（fail-closed + 完成欠账）；`EnemyPhaseScope` 仅 Layer 标签；`ChooseSession` 单层假设。
+
+## 结论
+- r42 把终态归属从「token 子串搜索」收紧为「最内层状态机帧 + 被跟踪类型匹配」，并保留 fallback 路径与三个计数（ignored/hazard/fallback）；欠账模型抽为可单测纯类并补齐 6 个测试方法；EnemySync 同步修复拆出独立分支与审阅文档。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。下一步 r43：继续找能触发并发/异常路径的实机样本（同 Scope 两条 Damage、SetException、FillSections）；补 P1 覆盖（Running-at-cleanup、反制、GameOver 等）。

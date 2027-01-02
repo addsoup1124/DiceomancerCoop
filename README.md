@@ -3,7 +3,7 @@
 非官方《Diceomancer》联机协作 + 自动玩家 mod 的源码仓库（仅供审阅/开发）。
 与 UltraPiggyStudio 无关；仓库**不包含**任何游戏本体文件、反编译源码、游戏 DLL 或本地化资源，也不包含运行日志/存档/配置。
 
-当前快照：2027-01-02，0.4.6.36，插件源码对应**诊断构建** `C5F4ACF7…`（r41，922,112 B，173 个挂点，含默认关闭的 ResolutionTrace，并含同步修复；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），79 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§30 和 `docs/RESOLUTION-TRACE-FINDINGS.md`（r41：UniTask Lease 真实终态 `SetResult/SetException`、choose-session 仅由 Submit 结束、来源优先级统一、`FillSections` 兜底抑制；`unilease_terminal` 两端 100% 收尾，unscoped 0）。
+当前快照：2027-01-02，0.4.6.36，插件源码对应**诊断构建** `B3061972…`（r42，925,184 B，173 个挂点，含默认关闭的 ResolutionTrace，并含同步修复（已拆 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`）；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），99 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§31 和 `docs/RESOLUTION-TRACE-FINDINGS.md`（r42：UniTask 终态改为最内层 async 状态机帧判定、欠账模型单测、EnemySync 同步修复独立分支；`unilease_terminal` 两端 100% 收尾，unscoped 0）。
 完整历史与最新实测状态见 [`docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`](docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md)（重点读 §18–§23），**给外部审阅者的一页摘要见 [`docs/REVIEW-BRIEF.md`](docs/REVIEW-BRIEF.md)**。
 
 ## 目录

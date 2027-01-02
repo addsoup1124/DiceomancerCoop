@@ -574,7 +574,7 @@ namespace Diceomancer.Coop.Plugin
                 if (winM != null) { harmony.Patch(winM, prefix: new HarmonyMethod(hook(nameof(WinPrefix)))); patched++; }
 
                 _enabled = patched > 0;
-                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r41 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "，UniTask调用点=" + uniPatched + "，UniTask终态=" + uniTerminalPatched + "，chooseSession=" + choosePatched + "）" + (uniErr.Length > 0 ? " uniErr=" + uniErr : "") + (uniTerminalErr.Length > 0 ? " uniTerminalErr=" + uniTerminalErr : "") + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
+                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r42 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "，UniTask调用点=" + uniPatched + "，UniTask终态=" + uniTerminalPatched + "，chooseSession=" + choosePatched + "）" + (uniErr.Length > 0 ? " uniErr=" + uniErr : "") + (uniTerminalErr.Length > 0 ? " uniTerminalErr=" + uniTerminalErr : "") + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
             }
             catch (Exception ex)
             {
@@ -902,15 +902,68 @@ namespace Diceomancer.Coop.Plugin
             catch (Exception ex) { Emit("unilease_error", -1, -1, "phase=unileaseSetException " + ex.Message); }
         }
 
+        // r42：终态归属改按「最内层 async 状态机帧」判定。
+        // r41 用 token 子串搜索：若 DealDamage.MoveNext 正在 await 一个内部子 UniTask，子任务先完成时
+        // 调用栈仍含 <DealDamage>d__ 帧 → 会把子任务的 SetResult 误记为 DealDamage 完成（提前关 Lease）。
+        // 现在从调用栈最内层往上找第一个实现 IAsyncStateMachine 的声明类型（跳过本插件与 UniTask 内部帧）：
+        //   - 最内层状态机类型 == 被跟踪 Lease 的 SmType → 该状态机完成，记欠账；
+        //   - 最内层不是被跟踪类型 → 子/无关 UniTask 的完成，忽略（若外层还有被跟踪的 Damage 状态机，记 hazard 计数）。
+        // 极少数拿不到状态机帧的情况才退回 r41 的 token 搜索，并记 fallback。
         private static void OnUniTaskBuilderTerminal(MethodBase __originalMethod, string why)
         {
-            // builder 是泛型结构体/结构体，类型级挂点拿不到状态机实例；只能从调用栈推断是哪一个状态机类型完成了。
-            // 做法：调用栈里出现的 Damage/<DealDamage>d__N / <AdjustDamage>d__N 类型名 + 当前存活 UniLease 的 SmType 匹配。
             try
             {
+                if (_uniLeases.Count == 0) return;  // 无存活 Lease：最常见的路径，直接返回
+                Type inner = null;
+                Type outerTracked = null;
+                int outerLive = 0;
+                try
+                {
+                    var st = new System.Diagnostics.StackTrace(false);
+                    for (int i = 0; i < st.FrameCount; i++)
+                    {
+                        var m = st.GetFrame(i)?.GetMethod();
+                        if (m == null) continue;
+                        var dt = m.DeclaringType;
+                        if (dt == null) continue;
+                        if (dt == typeof(ResolutionTrace)) continue;
+                        string ns = dt.Namespace ?? "";
+                        if (ns.StartsWith("Cysharp.Threading.Tasks", StringComparison.Ordinal)) continue;
+                        if (!typeof(System.Runtime.CompilerServices.IAsyncStateMachine).IsAssignableFrom(dt)) continue;
+                        if (inner == null) { inner = dt; continue; }
+                        // 外层状态机帧：是否是仍存活的被跟踪 Damage 状态机（r41 的 token 搜索会误命中的情形）
+                        int live;
+                        var t = FindTrackedUniSmType(dt, out live);
+                        if (t != null && live > 0) { outerTracked = t; outerLive = live; break; }
+                    }
+                }
+                catch { }
+
+                if (inner != null)
+                {
+                    int live;
+                    var tracked = FindTrackedUniSmType(inner, out live);
+                    if (tracked != null && live > 0)
+                    {
+                        OnUniTaskCompleted(tracked, why, "innermost_sm");
+                        return;
+                    }
+                    _uniTermIgnored++;
+                    if (outerTracked != null)
+                    {
+                        _uniTermHazard++;
+                        Emit("unilease_terminal_reject", -1, -1,
+                            "innermost=" + DescribeStateMachineType(inner) + " why=" + why +
+                            " outerTracked=" + DescribeStateMachineType(outerTracked) + " outerLive=" + outerLive +
+                            " note=r42 最内层状态机不是被跟踪类型 → 子/无关 UniTask 的完成被忽略（r41 的 token 搜索会误记父 Damage 完成）");
+                    }
+                    return;
+                }
+
+                // 兜底：栈里找不到状态机帧（例如 builder 被非状态机代码直接使用）。沿用 r41 的 token 搜索并标 fallback。
+                _uniTermFallback++;
                 string hint = StackHint();
                 if (string.IsNullOrEmpty(hint)) return;
-                // 找栈中最内层（最早出现）的 "<DealDamage>d__" / "<AdjustDamage>d__" 片段，映射到存活 Lease 的 SmType
                 Type hitType = null; int bestPos = int.MaxValue;
                 for (int i = 0; i < _uniLeases.Count; i++)
                 {
@@ -920,9 +973,19 @@ namespace Diceomancer.Coop.Plugin
                     if (pos >= 0 && pos < bestPos) { bestPos = pos; hitType = l.SmType; }
                 }
                 if (hitType == null) return;
-                OnUniTaskCompleted(hitType, why);
+                Emit("unilease_terminal_fallback", -1, -1,
+                    "sm=" + hitType.Name + " why=" + why + " hint=" + (hint.Length > 200 ? hint.Substring(0, 200) : hint) +
+                    " note=无状态机帧，退回 token 搜索（需复查）");
+                OnUniTaskCompleted(hitType, why, "token_fallback");
             }
             catch { }
+        }
+
+        private static string DescribeStateMachineType(Type t)
+        {
+            if (t == null) return "?";
+            try { return (t.DeclaringType != null ? t.DeclaringType.Name + "/" : "") + t.Name; }
+            catch { return "?"; }
         }
 
         private static string TriggerNameOf(object trig)

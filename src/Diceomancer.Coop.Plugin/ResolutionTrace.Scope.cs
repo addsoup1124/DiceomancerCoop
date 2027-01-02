@@ -136,10 +136,17 @@ namespace Diceomancer.Coop.Plugin
         }
 
         /// <summary>r41：UniTask 显式 Lease 的真实终态追踪 —— AsyncUniTaskMethodBuilder(.&lt;T&gt;).SetResult/SetException 前缀。
-        /// 完成事件只能按状态机类型识别（类型级挂点、无 __instance）；同类型多 Lease 用欠账模型批量收尾，不猜实例。</summary>
-        private static readonly Dictionary<Type, int> _uniCompletionDebt = new Dictionary<Type, int>();
+        /// 完成事件只能按状态机类型识别（类型级挂点、无 __instance）；同类型多 Lease 用欠账模型批量收尾，不猜实例。
+        /// r42：欠账逻辑抽到纯类 <see cref="UniTaskLeaseDebtModel"/>（可单元测试）；并新增终态归属诊断计数。</summary>
+        private static readonly UniTaskLeaseDebtModel _uniDebtModel = new UniTaskLeaseDebtModel();
         private static readonly Dictionary<Type, int> _uniPeakByType = new Dictionary<Type, int>();
         private static int _uniOverlapEvents, _uniPeakOverall, _uniAmbiguousCompletions;
+        /// <summary>r42：SetResult/SetException 到达时最内层状态机不是被跟踪类型（子/无关 UniTask 完成）→ 忽略的次数。</summary>
+        private static int _uniTermIgnored;
+        /// <summary>r42：其中「r41 的 token 子串搜索会误命中存活 Damage Lease」的次数（父 Damage 帧仍在栈上）——即被本轮修掉的误归属风险。</summary>
+        private static int _uniTermHazard;
+        /// <summary>r42：栈里找不到状态机帧、退回 token 搜索的次数（极少数；有则说明需要复查）。</summary>
+        private static int _uniTermFallback;
 
         // r39：EncounterBaseline 影子上下文（显式进入；目前只有 EnemySync.ApplyScalePayload —— 难度缩放/开战准备）。
         // 它不是 OperationScope：HP 写入归属 baseline 计数，不计入任何命令/Trigger 的 Scope，也不是 unscoped。
@@ -835,23 +842,42 @@ namespace Diceomancer.Coop.Plugin
             return n;
         }
 
+        /// <summary>r42：按状态机类型找被跟踪的 SmType（同一 Type 或全名相同）与存活 Lease 数。
+        /// 供「最内层状态机帧」终态判定使用；找不到返回 null。</summary>
+        internal static Type FindTrackedUniSmType(Type smType, out int live)
+        {
+            live = 0;
+            if (smType == null) return null;
+            Type found = null;
+            for (int i = 0; i < _uniLeases.Count; i++)
+            {
+                var l = _uniLeases[i];
+                if (l == null || l.Ended || l.SmType == null) continue;
+                if (l.SmType == smType || string.Equals(l.SmType.FullName, smType.FullName, StringComparison.Ordinal))
+                {
+                    found = l.SmType;
+                    live++;
+                }
+            }
+            return live > 0 ? found : null;
+        }
+
         /// <summary>r41：AsyncUniTaskMethodBuilder.SetResult/SetException 前缀 —— 按状态机类型记完成欠账；
-        /// 欠账 == 存活数时批量收尾（同类型多 Lease 时无法判实例，不猜）。</summary>
-        internal static void OnUniTaskCompleted(Type smType, string why)
+        /// 欠账 == 存活数时批量收尾（同类型多 Lease 时无法判实例，不猜）。
+        /// r42：欠账逻辑在 <see cref="UniTaskLeaseDebtModel"/>；调用方已用「最内层状态机帧」证明该终态属于该类型。</summary>
+        internal static void OnUniTaskCompleted(Type smType, string why, string via = "innermost_sm")
         {
             if (!_enabled || smType == null) return;
             try
             {
                 int live = UniLiveCountOf(smType);
                 if (live <= 0) return;
-                int debt;
-                _uniCompletionDebt.TryGetValue(smType, out debt);
-                debt++;
-                _uniCompletionDebt[smType] = debt;
+                bool closeAll = _uniDebtModel.NoteCompletion(smType, live);
+                int debt = _uniDebtModel.DebtOf(smType);
                 Emit("unilease_completion", -1, -1,
-                    "sm=" + smType.Name + " why=" + why + " liveSameType=" + live + " completionDebt=" + debt +
+                    "sm=" + smType.Name + " why=" + why + " via=" + via + " liveSameType=" + live + " completionDebt=" + debt +
                     (live > 1 ? " (同类型多 Lease，无法判定实例；欠账满额才批量收尾)" : ""));
-                if (debt < live) return;
+                if (!closeAll) return;
                 // 全部完成：批量关闭该类型所有存活 Lease
                 var copy = new List<UniLease>();
                 for (int i = 0; i < _uniLeases.Count; i++) { var l = _uniLeases[i]; if (l != null && !l.Ended && l.SmType == smType) copy.Add(l); }
@@ -867,7 +893,7 @@ namespace Diceomancer.Coop.Plugin
                         " why=" + l.EndWhy + " dur=" + (CoopClock.Seconds - l.StartedAt).ToString("0.000") +
                         " activeUniLeases=" + _uniLeases.Count + " match=" + (copy.Count > 1 ? "batch_all_done" : "unique"));
                 }
-                _uniCompletionDebt.Remove(smType);
+                _uniDebtModel.Clear(smType);
             }
             catch { }
         }
@@ -889,6 +915,7 @@ namespace Diceomancer.Coop.Plugin
                     "ul=#U" + found.Id + " kind=" + found.Kind + " scope=" + (found.Scope != null ? ScopeTag(found.Scope.Id) : "unscoped") +
                     " why=" + found.EndWhy + " dur=" + (CoopClock.Seconds - found.StartedAt).ToString("0.000") +
                     " activeUniLeases=" + _uniLeases.Count);
+                _uniDebtModel.Prune(UniLiveCountOf);
             }
             catch { }
         }
@@ -952,6 +979,8 @@ namespace Diceomancer.Coop.Plugin
                     "ul=#U" + l.Id + " kind=" + l.Kind + " scope=" + ScopeTag(s.Id) + " why=" + why +
                     " dur=" + (CoopClock.Seconds - l.StartedAt).ToString("0.000") + " activeUniLeases=" + _uniLeases.Count + " fallback=1");
             }
+            // r42：兜底关闭后，存活归零的类型欠账一并清掉，避免陈旧欠账让下一批同类型 Lease 被提前批量收尾。
+            _uniDebtModel.Prune(UniLiveCountOf);
         }
 
         /// <summary>r40：Damage.DealDamage / Damage.AdjustDamage 的调用点登记（显式、只此两处；不挂 445 个 UniTask 状态机）。</summary>
@@ -1696,7 +1725,8 @@ namespace Diceomancer.Coop.Plugin
                    " asyncPeak=" + _asyncPeakOverall + " asyncOverlapEvents=" + _asyncOverlapEvents + " asyncAmbiguous=" + _asyncAmbiguousCount +
                    " uniLeases=" + _uniLeases.Count + " uniBegin=" + _uniLeaseBeginCount + " uniEnd=" + _uniLeaseEndCount +
                    " uniAmbiguous=" + _uniLeaseAmbiguous + " uniPeak=" + _uniPeakOverall + " uniOverlapEvents=" + _uniOverlapEvents +
-                   " uniDebtTypes=" + _uniCompletionDebt.Count +
+                   " uniDebtTypes=" + _uniDebtModel.DebtTypeCount +
+                   " uniTermIgnored=" + _uniTermIgnored + " uniTermHazard=" + _uniTermHazard + " uniTermFallback=" + _uniTermFallback +
                    " chooseSession=" + (_chooseSessionActive ? "#C" + _chooseSessionId : "-") +
                    " baselineStack=" + _baselineStack.Count + " writers=" + _writers.Count + " hpScopes=" + _hpEventScope.Count +
                    " hpBaselines=" + _hpEventBaseline.Count +

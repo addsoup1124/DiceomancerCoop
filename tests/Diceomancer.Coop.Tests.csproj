@@ -22,6 +22,8 @@
              Exclude="..\src\Diceomancer.Coop.Core\SteamTransport.cs" />
     <Compile Include="..\src\Diceomancer.Coop.Plugin\StatePusher.cs"
              Link="StatePusher.cs" />
+    <Compile Include="..\src\Diceomancer.Coop.Plugin\UniTaskLeaseDebt.cs"
+             Link="UniTaskLeaseDebt.cs" />
   </ItemGroup>
 
 </Project>

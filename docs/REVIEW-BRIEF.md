@@ -1,7 +1,7 @@
 # REVIEW BRIEF — DiceomancerCoop 0.4.6.36（2026-12-31 快照）
 
 给外部审阅者（GPT）的一页版。完整历史在 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`，重点 §18–§23。
-源码对应：插件**诊断构建** `C5F4ACF7…`（r41，922,112 B，173 个挂点，含默认关闭的 ResolutionTrace，并含 `ApplyScalePayload`/`ScaleSections` 同步修复；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；79 tests passed。r32–r41 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，第二轮/第三轮架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§30。r41 已落地：UniTask Lease 真实终态追踪（`AsyncUniTaskMethodBuilder` 非泛型 + 封闭泛型 `SetResult/SetException`，`unilease_terminal` A90/90、B46/46，兜底 0）；choose-session 仅由 SubmitChangeRNumber 的 Lease 结束；`CurrentScopeForUniStart` 先排除 `remoteControl`；`ScaleSections` 的 `FillSections` 回退分支纳入抑制。r41 最终 `unscoped_shared_write` 两端 0。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
+源码对应：插件**诊断构建** `B3061972…`（r42，925,184 B，173 个挂点，含默认关闭的 ResolutionTrace；同步修复与 r41 相同，已拆到 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；99 tests passed。r32–r42 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，第二轮/第三轮架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§31。r42 已落地：UniTask 终态归属从 token 子串搜索改为「最内层 async 状态机帧」（`via=innermost_sm`，`uniTermIgnored` A2/B0、`uniTermHazard` 0、`uniTermFallback` 0）；`UniTaskLeaseDebt.cs` 纯类 + 6 个单测方法（99 tests passed）；EnemySync 修复独立分支。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
 
 ## 1. 系统模型（务必先理解）
 

@@ -1,14 +1,23 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 41 + diagnostic ResolutionTrace + sync fix; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 42 + diagnostic ResolutionTrace + sync fix on branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   c5f4acf70f9335c8ee015df1006e563a4970ebfecfdb375596360c66c286266d
+DiceomancerCoop.dll   b3061972bf23d3dbdd59caa8b878a6569e7540d5f7cdcba70e2d75209cfada60
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
-Verification: compile OK (0 errors); 79/79 tests pass.
+Verification: compile OK (0 errors); 99/99 tests pass.
+- Round 42 diagnostic build (B3061972, 925,184 B, 173 hooks, not packaged in the full zip):
+  ResolutionTrace r42 —
+  Terminal attribution via innermost async state-machine frame: OnUniTaskBuilderTerminal now walks the stack and takes
+  the innermost IAsyncStateMachine declaring type; only a match against a live UniLease SmType counts as completion
+  (via=innermost_sm). A non-tracked innermost frame is ignored (uniTermIgnored; hazard counter if an outer tracked
+  frame exists). Token-substring search is only a fallback (uniTermFallback). unilease_begin/end A 89/89, B 73/73, all
+  unilease_terminal:completed, all via=innermost_sm; uniTermIgnored A 2, uniTermHazard 0, uniTermFallback 0.
+  UniTaskLeaseDebtModel extracted to UniTaskLeaseDebt.cs (pure, unit-tested): 6 new test methods / 20 assertions, 99 passed.
+  EnemySync sync fix isolated on branch sync/enemysync-scaling-fix (b8799ae) + docs/SYNC-FIX-REVIEW.md.
 - Round 41 diagnostic build + sync-fix completion (C5F4ACF7, 922,112 B, 173 hooks, not packaged in the full zip):
   ResolutionTrace r41 —
   UniTask Lease real terminal tracking: DamageCallPrefix records the async state-machine type; AsyncUniTaskMethodBuilder

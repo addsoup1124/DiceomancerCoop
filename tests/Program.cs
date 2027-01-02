@@ -95,6 +95,12 @@ namespace Diceomancer.Coop.Tests
                 TestRawPingProbeGetsPong();
                 TestActionRangeCatchup();
                 TestWiredHandshakeThenClientAction();
+                TestUniTaskDebtSingleLeaseCompletes();
+                TestUniTaskDebtTwoConcurrentLeasesDoNotCloseEarly();
+                TestUniTaskDebtCompletedLeaseDoesNotDisturbOtherType();
+                TestUniTaskDebtLateDuplicateCompletionDoesNotGoNegative();
+                TestUniTaskDebtPruneClearsStaleAfterFallbackClose();
+                TestUniTaskDebtClearAfterBatch();
             }
             catch (Exception ex)
             {
@@ -646,6 +652,64 @@ namespace Diceomancer.Coop.Tests
             Check(host.Log.Count == 1 && host.Log[0].Source == 1 &&
                   host.Log[0].Ordinal == ordinal && host.Log[0].Seq == 0,
                   "Wired handshake: host receives, sequences and orders the client action");
+        }
+
+        // ── r42：UniTask Lease「类型 + 完成欠账」模型（纯逻辑，与实机无关）──────────────
+        private sealed class FakeSmA { }
+        private sealed class FakeSmB { }
+
+        private static void TestUniTaskDebtSingleLeaseCompletes()
+        {
+            var m = new UniTaskLeaseDebtModel();
+            Check(m.NoteCompletion(typeof(FakeSmA), 1), "debt: single lease 1st completion closes");
+        }
+
+        private static void TestUniTaskDebtTwoConcurrentLeasesDoNotCloseEarly()
+        {
+            var m = new UniTaskLeaseDebtModel();
+            Check(!m.NoteCompletion(typeof(FakeSmA), 2), "debt: 2 live, 1st completion does not close");
+            Check(m.DebtOf(typeof(FakeSmA)) == 1, "debt: 2 live -> debt 1 after 1st completion");
+            Check(m.NoteCompletion(typeof(FakeSmA), 2), "debt: 2 live, 2nd completion closes batch");
+            m.Clear(typeof(FakeSmA));
+            Check(m.DebtOf(typeof(FakeSmA)) == 0, "debt: cleared after batch close");
+        }
+
+        private static void TestUniTaskDebtCompletedLeaseDoesNotDisturbOtherType()
+        {
+            var m = new UniTaskLeaseDebtModel();
+            m.NoteCompletion(typeof(FakeSmA), 2);
+            Check(m.DebtOf(typeof(FakeSmA)) == 1 && m.DebtOf(typeof(FakeSmB)) == 0, "debt: type A debt 1, type B untouched");
+            Check(m.NoteCompletion(typeof(FakeSmB), 1), "debt: type B single closes independently");
+            m.Clear(typeof(FakeSmB));
+            Check(m.DebtOf(typeof(FakeSmA)) == 1, "debt: clearing B does not touch A");
+            Check(m.NoteCompletion(typeof(FakeSmA), 2), "debt: A 2nd completion closes batch");
+        }
+
+        private static void TestUniTaskDebtLateDuplicateCompletionDoesNotGoNegative()
+        {
+            var m = new UniTaskLeaseDebtModel();
+            Check(!m.NoteCompletion(typeof(FakeSmA), 0), "debt: live 0 completion ignored");
+            Check(m.DebtOf(typeof(FakeSmA)) == 0, "debt: ignored completion leaves debt 0");
+            Check(!m.NoteCompletion(null, 1), "debt: null type ignored");
+        }
+
+        private static void TestUniTaskDebtPruneClearsStaleAfterFallbackClose()
+        {
+            var m = new UniTaskLeaseDebtModel();
+            Check(!m.NoteCompletion(typeof(FakeSmA), 2), "debt: 2 live, 1 debt");
+            Check(m.Prune(_ => 1) == 0, "debt: prune keeps debt while live > 0");
+            Check(m.Prune(_ => 0) == 1, "debt: prune clears debt once live == 0 (fallback close)");
+            Check(!m.NoteCompletion(typeof(FakeSmA), 2), "debt: after prune, new batch starts at debt 0");
+            Check(m.DebtOf(typeof(FakeSmA)) == 1, "debt: new batch 1st completion -> debt 1/2");
+        }
+
+        private static void TestUniTaskDebtClearAfterBatch()
+        {
+            var m = new UniTaskLeaseDebtModel();
+            Check(m.NoteCompletion(typeof(FakeSmA), 1), "debt: 1 live, 1 completion closes");
+            m.Clear(typeof(FakeSmA));
+            Check(m.DebtTypeCount == 0, "debt: no stale types after clear");
+            Check(!m.NoteCompletion(typeof(FakeSmA), 2), "debt: fresh batch 1/2 does not close early");
         }
     }
 }
