@@ -951,3 +951,72 @@ A 端开 DICE_COOP_UNITASK_PROBE=1（探针运行版），新增 D 段：探针�
 - **BattleScope 旧问题**：r44 探针轮 A 1 次状态不一致（@#6/#28 类，同场座位变化 → 重发敌人全量），最终版 0/0；属独立同步问题，r44 未动。
 - EnemySync 修复仍在独立分支 sync/enemysync-scaling-fix @ 8799ae，未混入诊断主线。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。
+
+---
+
+# 第十三次诊断（r45，2027-01-02 22:52–23:02）：生命周期 P1 定向取样（反制、Running-at-cleanup）；更正 r44 的 P1 盘点口径
+
+**目的**：按 GPT 对 r44 的复审，r45 不再改 UniTask 模型、不启动 Ticket/ResolutionGroup、不新增挂点（仍 173 个）；只做生命周期 P1 定向取样：① Running-at-cleanup（inish_keep_running）；② 反制（countered_start）；③ 重新核对 GameOver 清队与 skipped_invalid 的真实样本。**新增的只是默认关闭的诊断探针（DICE_COOP_LIFECYCLE_PROBE），未改同步行为、未增挂点。**
+
+**构建**：
+- 探针版 `C5D8D8AA346CF57216F4D85EB809782442DFE5BA3A2EDFB7619B14D1C7E69CB5`（939,008 B，173 挂点；counter 探针）；`5DEC38431F91F1C041798841EC628A41A8AA1DFDE8FE8B35552C1033F25091CC`（939,520 B；gameover 探针改为直接调 GameOverAndCleanAllCommand）；
+- 最终交付版 `F1D641916D46A926D7F6CB3D1CB870D552E98B435727DFDF753B52FA0DA514B0`（939,520 B，173 挂点；安装日志 r45；含 ResolutionTrace.LifecycleProbe.cs，默认关闭）；Core `FB98BE83…` 未变；**141 tests passed**（未新增测试，模型未改）。
+
+## 1. 先更正 r44 的 P1 盘点口径（重要）
+r44 只按**事件名**聚合，漏掉了 eason= 字段里的终态原因。按 ev|reason 重新聚合 65 个归档 / 136 份日志后：
+
+| 路径 | 真实样本 | 说明 |
+|---|---|---|
+| skipped_invalid | **有**：cmd_terminal_inferred|skipped_invalid=4 + cmd_terminal|skipped_invalid=4（共 8） | r40-verify / r43-final / r44-final / r44-final2；均为 CommandIntentionTriggered 的 CheckIsValid=false（意图目标已死） |
+| cleanup_dropped | **有**：cmd_terminal_cleanup|cleanup_dropped=187 + cmd_terminal|cleanup_dropped=228（共 415） | 清队时队列中未执行的命令 |
+| gameover_cleanup | **有**：cleanup_begin|gameover_cleanup=7、cleanup_confirmed|gameover_cleanup=7 | r38-first / r41-first / r43-probe 等（unning=0 finishes=0） |
+| unknown_removal | **有**：115 + 115 = 230 | 主要是 #S1/#S2/#S3 三个 unknown 菜单 Scope |
+| inish_cancelled | **有**：inish_cancelled|battle_over_cleanup=84 | 清队取消排队中的 Finish |
+| inish_battleover_resolve | 71 | BattleOver 立即结算替代路径 |
+| countered_start | **r45 前为 0** | 本轮由探针取得 1 个真实样本（见 §2） |
+| inish_keep_running | **r45 前为 0** | 本轮由探针取得 1 个真实样本（见 §3） |
+| esolver_complete_no_finish | **r45 前为 0** | 本轮随反制样本一并取得（countered=1） |
+| cleanup_begin|battle_over_cleanup | 154（inish_cancelled 84、keepRunning 0） | 普通战斗结束未触及 Running-at-cleanup |
+| cmd_terminal_cleanup|queue_cleared=41 | 41 | 另一条清队原因（非 battle_over/gameover 命名） |
+
+结论：r44 说的「skipped_invalid / gameover_cleanup 零样本」不成立，是统计口径问题；真正零样本的是 countered_start、inish_keep_running、esolver_complete_no_finish。
+
+## 2. 反制路径（countered_start）—— 探针 + 实机
+- 新增 ResolutionTrace.LifecycleProbe.cs（默认关闭，仅 DICE_COOP_LIFECYCLE_PROBE 含对应 token 且诊断启用时运行一次；不改同步行为）。
+- token counter_at_resolve：在 CommandResolveCard.Execute 前缀、resolve 帧建立之后，反射调用该卡片的**真实** CardBase.CardBeenCountered()。随后 Execute 自己检查 IsCardCountered() 为真，走游戏真实反制分支（wait CardBeenCountered() → 不创建 CommandCardFinish → 返回）。
+- 实测（`C5D8D8AA…`，A 开探针 / B 不开，22:52:01 启动、22:53:58 关闭，各 2 胜；归档 uild/incoming/fullauto-0.4.6.36-20270102-2252-r45-counter/，A 799,031 B 95198189…、B 878,671 B 5C9CE9B0…）：
+  - lifecycle_probe_counter_inject card=StoneAxe resolve=4e27f146
+  - countered_start id=1 … card=StoneAxe enc=5000#1 dur=0.003 (等 CommandFinished 收口)（CounteredPrefix 命中 resolve 帧）
+  - esolver_complete_no_finish id=1 … countered=1 dur=0.751 hpOps=0 scope=#S18
+  - rame_closed id=1 … terminal=resolver_countered … hpEvents=0 hpSet=0 hpDelta=0 hpApply=1 controlSends=1
+  - cmd_terminal type=CommandResolveCard scope=#S18 reason=completed
+  - A/B 各 2 胜、状态不一致 0/0、分叉 0/0；unilease A16/16、B12/12 全 completed。
+- 说明：反制是**探针注入**（受控入口，与 r43 的 UniTask 探针同性质），不是正常对局自然遇到会反制的敌人（历史归档里 EnemyIntentionCounterSpell 仅出现 3 次，且未产生 countered_start）；但它走的是游戏自己的 IsCardCountered() 分支、真实 CardBeenCountered/CounteredPrefix/esolver_complete_no_finish/esolver_countered 收口链。
+
+## 3. Running-at-cleanup（inish_keep_running）—— 探针 + 实机
+- token gameover_at_finish：在 CommandCardFinish.Execute 前缀（Finish 正在执行、仍在队列中）调用真实 PlayerCommandHandler.GameOverAndCleanAllCommand()（即 CommandGameOver.GameOver() 内部那一句；
+ew CommandGameOver() 会被插件 DeathSync.GameOverPrefix 在联机队友活着时**有意拦截**，所以直接调同一清理方法）。
+- 实测（`5DEC3843…`，A 开探针 / B 不开，22:56:52 启动、22:58:38 关闭，各 2 胜；归档 uild/incoming/fullauto-0.4.6.36-20270102-2256-r45-gameover/，A 679,418 B FA9E6369…、B 697,479 B 79CD3BE0…）：
+  - inish_execute_start id=1 … card=StoneAxe … state=running scope=#S18
+  - lifecycle_probe_gameover_inject finishObj=06635ea2 via=PlayerCommandHandler.GameOverAndCleanAllCommand
+  - cleanup_candidate id=1 … reason=gameover_cleanup … executing=1 inQueue=1 state=finish_running
+  - cleanup_begin id=1 reason=gameover_cleanup finishes=1 queuedUnstarted=0 running=1 queueLen=1
+  - inish_keep_running id=1 … card=StoneAxe … reason=gameover_cleanup inQueue=0 executing=1
+  - cleanup_confirmed id=1 reason=gameover_cleanup observed=1 cancelled=0 keepRunning=1 stillQueued=0 alreadyTerminal=0 unmapped=0 queueLenAfter=0 executingIsFinish=1 openFrames=1
+  - 之后该 Finish **继续跑完**：inish_complete id=1 … hpOps=1 hpDelta=1 controlSends=2 scope=#S18 → rame_closed id=1 terminal=finish_complete → cmd_terminal type=CommandCardFinish scope=#S18 reason=completed
+  - A cleanup_begin=3（gameover_cleanup running=1 ×1、attle_over_cleanup finishes=1 queued=1 ×1、attle_over_cleanup finishes=0 ×1）、inish_keep_running=1、inish_complete=4、inish_cancelled=1、cmd_terminal_cleanup=7；B inish_keep_running=0；A 状态不一致 1（@#8，本地 3/60 vs 对方「敌=分场」，前后 同场座位变化(0,1)→重发敌人全量）/ 分叉 0。
+- 这验证了 inish_keep_running 分支：清队时正在执行的 Finish 不被取消、继续完成，且之后正常收口。
+
+## 4. 最终版验证（`F1D64191…`，939,520 B，22:59:39 启动、23:02:21 关闭，约 2.7 分钟，两端探针均未开）
+归档 uild/incoming/fullauto-0.4.6.36-20270102-2259-r45-final/（A-host 1,390,155 B  58DCCB3…；B-client 1,477,191 B 8D53420C…）：
+- 安装日志 ResolutionTrace r45 已启用（173 个挂点…）；**0 条 lifecycle_probe_ / unitask_probe_ 事件**（默认关闭）。
+- A/B 各 3 胜；unilease_begin/end A **53/53**、B **48/48**，全部 unilease_terminal:completed；choose_session 8/8 与 6/6；unscoped_shared_write 0/0；A 状态不一致 1（@#8，本地 7/60 vs 对方 10/60，前后 同场座位变化(0,1)）/ 分叉 0，B 0/0。
+- 归档的 counter / gameover 探针轮为中间构建（C5D8D8AA…、5DEC3843…），与最终版仅差安装日志标签文本。
+
+## 5. 未覆盖 / 限制（如实）
+- counter_at_resolve 与 gameover_at_finish 都是**探针注入**的受控样本：反制走的是游戏真实 IsCardCountered() 分支；GameOver 清队调的是真实 GameOverAndCleanAllCommand()，但**绕过了**被插件 DeathSync.GameOverPrefix 有意拦截的 
+ew CommandGameOver() 构造链（联机下该构造本就被拦，属设计行为）。
+- 正常对局里仍没有自然出现的反制或 Running-at-cleanup 样本；两者出现频率未知。
+- 未新增挂点、未改 UniTask 模型、未改同步行为；EnemySync 修复仍在独立分支 sync/enemysync-scaling-fix @ 8799ae。
+- BattleScope 旧问题仍在（r45 探针轮与最终版 A 各 1 次不一致），属独立同步问题。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。

@@ -1,14 +1,24 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 44 + diagnostic ResolutionTrace + UniTask self-test probe + sync fix on branch; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 45 + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   cfcd0f06dc809d14006e8e71957452b0a4a89c9ae853fc9b1dfe923245a8cff1
+DiceomancerCoop.dll   f1d641916d46a926d7f6cb3d1cb870d552e98b435727dfdf753b52fa0da514b0
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 141/141 tests pass.
+- Round 45 diagnostic build (F1D64191, 939,520 B, 173 hooks, not packaged in the full zip):
+  Lifecycle P1 targeted sampling (no UniTask model change, no new hooks, no sync change).
+  Corrected r44 P1 census by ev|reason: skipped_invalid 8, cleanup_dropped 415, gameover_cleanup 14,
+  unknown_removal 230, finish_cancelled|battle_over_cleanup 84 all have real samples; the zero-sample set before r45
+  was countered_start, finish_keep_running, resolver_complete_no_finish.
+  New ResolutionTrace.LifecycleProbe.cs (default off, DICE_COOP_LIFECYCLE_PROBE): counter_at_resolve -> real
+  CardBase.CardBeenCountered -> countered_start -> resolver_complete_no_finish countered=1 -> frame_closed
+  terminal=resolver_countered; gameover_at_finish -> real GameOverAndCleanAllCommand at Finish.Execute ->
+  cleanup_candidate executing=1 -> finish_keep_running -> cleanup_confirmed keepRunning=1 -> Finish still completes.
+  Final build: probes off -> 0 probe events; A 53/53, B 48/48 unilease terminal:completed.
 - Round 44 diagnostic build (CFCD0F06, 936,960 B, 173 hooks, not packaged in the full zip):
   Deferred-reclaim boundary documented and unit-tested: when the live count changes, the current completion
   notification is dropped (rebase) and a remaining lease may not be reclaimed until Scope teardown fallback.
