@@ -1,4 +1,4 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 48 + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 49 docs + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
@@ -9,6 +9,12 @@ LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 141/141 tests pass.
+- Round 49 docs only (no code change; binary remains 498923EE, 940,544 B, 173 hooks):
+  r48 findings title time fixed to 2027-01-02 23:56 - 2027-01-03 00:01; README reading guide points to
+  architecture 18-23 and latest diagnostics 24-37; sync branch noted as base b8799ae (behavior fix) with HEAD d879302
+  (comment-only). New docs/HP-REVISION-PROTOCOL-DESIGN.md: host-authoritative per-enemy HP revision design
+  (full snapshot carries HpRev, kind 42 carries Rev, receiver compares appliedRev, optimistic-op rules, rollback
+  DICE_COOP_HPREV=0, open questions) - design only, no sync code changed.
 - Round 48 doc/comment correction build (498923EE, 940,544 B, 173 hooks, not packaged in the full zip):
   HP channel wording corrected: EnemyHpSet (kind 39) and EnemyHpDeltaBatch (kind 42) both use Sync.Send -> Control
   (Sync.SendOrdered has no callers); IsValueKind whitelist has 23/39, not 40/42; kind 23 snapshot and kind 42 delta share

@@ -1100,7 +1100,7 @@ r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 1
 
 ---
 
-# 第十六次诊断（r48，2027-01-03 00:xx）：更正 HP 通道口径（两条路径都在 Control 通道）；`Sync.SendOrdered`/`ApplyHpDeltaBatch` 注释对齐实现；探针 inject 事件移到回读验证之后；README/REVIEW-BRIEF 文档同步
+# 第十六次诊断（r48，2027-01-02 23:56–2027-01-03 00:01）：更正 HP 通道口径（两条路径都在 Control 通道）；`Sync.SendOrdered`/`ApplyHpDeltaBatch` 注释对齐实现；探针 inject 事件移到回读验证之后；README/REVIEW-BRIEF 文档同步
 
 **目的**：按 GPT 对 r47 的复审：① 更正 findings/HANDOFF/REVIEW-BRIEF 中「HP 增量走 SubmitAction 定序通道（kind 40/42）」的错误口径——实际 `DamageEvents` 的 kind 42 与 `EnemySync.EmitHpSet` 的 kind 39 都调用 `Sync.Send` → Control，`Sync.SendOrdered` 无调用方；② 修正 `Sync.SendOrdered()` 与 `ApplyHpDeltaBatch()` 的过期注释；③ 把 `lifecycle_probe_counter_inject` 移到回读验证成功之后；④ 同步 README 的 79 tests → 141 与 REVIEW-BRIEF 标题日期。**不改 UniTask 模型、不新增挂点（仍 173 个）、不改同步行为。**
 
@@ -1136,4 +1136,30 @@ r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 1
 - r48 只改注释与文档、移动一条探针日志顺序；**未修同步**（HP revision 方案待单独同步分支）。
 - 反制/Running-at-cleanup 仍为探针注入；BattleScope 竞态未修；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。
+
+
+---
+
+# 第十七次记录（r49，2027-01-03）：文档整理（r48 标题时间、README 阅读指引、同步分支 HEAD 说明）；HP revision 协议设计稿（只设计、不写实现）
+
+**范围**：按 GPT 对 r48 的复审，r49 **不改任何代码、不新增挂点（仍 173 个）、不改同步行为、不扩展 ResolutionTrace**；只做文档修正 + 同步线协议设计稿。
+
+## 1. 三处文档修正（GPT 复审 §4）
+- `RESOLUTION-TRACE-FINDINGS.md` 第十六次诊断标题：`2027-01-03 00:xx` → **`2027-01-02 23:56–2027-01-03 00:01`**（实际测试跨午夜：counter 轮 23:56:38–23:58:18、最终回归 23:58:40–00:01:15）。
+- `README.md` 阅读指引：`重点读 §18–§23` → **`架构定案看 §18–§23；最新诊断与实测看 §24–§37`**。
+- `README.md` / `docs/REVIEW-BRIEF.md` / `HANDOFF` 顶部当前状态：同步分支说明改为 **`sync/enemysync-scaling-fix` 分支（行为修复基线 `b8799ae`；当前 HEAD `d879302` 仅同步注释，无行为变化）**；历史记录里的旧 SHA 不改。`docs/SYNC-FIX-REVIEW.md` 与 `VERSION.txt` 的 r40 历史行仍写 `b8799ae`（那是行为修复基线，保留正确）。
+
+## 2. HP revision 协议设计稿（同步线，只设计）
+新增 `docs/HP-REVISION-PROTOCOL-DESIGN.md`，要点：
+- **问题**：kind 23 全量 与 kind 42 增量都在 Control 通道、无共享 revision/因果序号（r47 实证 + r48 口径更正）。
+- **推荐方案 A：主机权威 revision**（每怪一个 `hostNextRev[enemyId]`）：主机为自己与客户端产生的 HP 变更分配单调 revision；客户端本地先结算为乐观值并发 `ClientHpOp{baseRev}`，主机分配 rev、应用、广播 `(kind 42/39, rev)`；接收端按 `appliedRev` 判定——增量 `rev <= appliedRev` 丢弃、全量 `HpRev < appliedRev` 不覆盖、`HpRev >= appliedRev` 应用并推进；缺口缓冲/待补。**不推荐**各端独立计数器（GPT 指出的并发分叉）。
+- 与现有 `EnemyHpSet.OrderKey`（`(ms<<8)|seat`）关系：revision 优先，`OrderKey` 保留诊断/回退；`DICE_COOP_HPREV=0` 一键回退。
+- **未确认乐观操作**规则：客户端本地先结算但 `appliedRev` 不前进；收到主机全量 `HpRev >= baseRev` 时不得直接覆盖（否则重演 r45 @#8）——保留乐观值+pending op 等权威 rev，或「应用全量后重放未确认 op」。
+- 待决问题（评审回答）：revision 粒度（每怪 vs 整场）、乐观值回跳是否可接受、`ClientHpOp` 走哪条通道、`OrderKey` 是否最终删、`ContentVersion` 是否 bump、丢包/缺口补齐上限、重连/换遭遇复位、主机侧 `Snapshot()` 取 rev 时与 `CmdBusy()` 的关系。
+- 下一步：先评审定 §8 的 1/2/3/5 → 新开独立同步分支 `sync/hp-revision` 实现最小版本（不混诊断线）→ Core 单测 + 双开回归验证 r45 @#8 场景。
+
+## 3. 未改 / 限制
+- 未改任何代码、未新增挂点、未改同步行为、未扩展 ResolutionTrace；zip 仍为 r31；完整包仍是 r31。
+- BattleScope 竞态**未修**（设计稿是其修复方向的协议化）；反制/Running-at-cleanup 仍为探针注入；`EnemySync` 修复仍在独立分支。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。
 
