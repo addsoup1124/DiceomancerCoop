@@ -827,38 +827,38 @@ OperationScope #S44  (root=CommandCastCard(Strike), enc=5004#2)
 
 # 第十一次诊断（r43，2027-01-02 21:53–22:06）：欠账模型严格 == 与存活数变化清账、UniTask 自测入口（并发两 Lease + SetException）
 
-**目的**：按 GPT 对 r42 的复审，只做三件事，不新增挂点（173 个不变）、不启动 Ticket、不做正式 ResolutionGroup：① 修欠账模型在存活数变化时的边界（严格 ==、存活数变化清账重来、超额 fail-closed）+ 交叉单测；② 同类型多 Lease 真实并发验证（可控入口，不改正式同步行为）；③ 实际触发一次 SetException（自建状态机 + 真实 AdjustDamage/DealDamage）。
+**目的**：按 GPT 对 r42 的复审，只做三件事，不新增挂点（173 个不变）、不启动 Ticket、不做正式 ResolutionGroup：① 修欠账模型在存活数变化时的边界（严格 ==、存活数变化清账重来、超额 fail-closed）+ 交叉单测；② 同类型多 Lease 真实并发验证（可控入口，不改正式同步行为）；③ 实际触发一次 SetException（自建状态机 + 真实 `AdjustDamage`/`DealDamage`）。
 
 **构建**：
-- 探针运行版 `AAB65B7D8F250A68695A873CF31A81FC1210DFB36A380D11AFF46F9616A8A43E`（933,888 B，173 挂点；含 ResolutionTrace.UniTaskProbe.cs 与 UniTask 编译期引用；安装日志仍打 r42——标签是跑完后才改的）；
-- 最终交付版 `96C0878E63AC98C50DBCF8E7C92C7D99A557FE6E3F94B7F0C9F1DC507C227BF5`（933,888 B，173 挂点；安装日志 r43；含 DICE_COOP_UNITASK_PROBE=1 自测入口，默认关闭）；Core `FB98BE83…` 未变；**127 tests passed**（r42 的 99 + 28 新断言）。
+- 探针运行版 `AAB65B7D8F250A68695A873CF31A81FC1210DFB36A380D11AFF46F9616A8A43E`（933,888 B，173 挂点；含 `ResolutionTrace.UniTaskProbe.cs` 与 UniTask 编译期引用；安装日志仍打 r42——标签是跑完后才改的）；
+- 最终交付版 `96C0878E63AC98C50DBCF8E7C92C7D99A557FE6E3F94B7F0C9F1DC507C227BF5`（933,888 B，173 挂点；安装日志 r43；含 `DICE_COOP_UNITASK_PROBE=1` 自测入口，默认关闭）；Core `FB98BE83…` 未变；**127 tests passed**（r42 的 99 + 28 新断言）。
 
 ## 1. 欠账模型修正（GPT 复审 P0 §1）
-- UniTaskLeaseDebtModel 每条欠账记录 Debt + LiveAtLastNote（累计时存活数快照）。
-- NoteCompletion 只认**严格 ==**（d == liveCount 才返回 true 批量关闭）；d > liveCount → **不关闭**、记 AnomalyCount、清该类型欠账（fail-closed）。
-- 存活数在批量收尾前变化（LiveAtLastNote != liveCount）→ 清空该类型旧欠账、重新计数；触发这次变化的通知**不计入**新批次（保守）。
-- Prune 不再只看存活归零：存活数 != 快照也清（2→1 的陈旧欠账会被清掉）。
-- 诊断事件：unilease_debt_rebase（清账重来，带 ebasesTotal）、unilease_debt_anomaly（超额 fail-closed，带 nomaliesTotal）；	race_map_stats 增 uniDebtAnomalies/uniDebtRebases；unilease_completion 行可带 liveChanged=1 / ANOMALY=1。
-- **单测**（uild/tests/0.4.6.34/Program.cs，新增 4 组 / 28 断言，总计 127 passed）：
-  - TestUniTaskDebtLiveDropRebaseThenNewBatch：2 Lease 欠账 1 → 外部关 1 个 → Prune 清账 → 新批次 1 Lease 一次关闭（不继承旧欠账）；
-  - TestUniTaskDebtLiveDropWithoutPruneRebases：存活 2→1 且未 Prune → 下一次完成通知清账重来（RebaseCount=1）、不关 Lease → 新批次严格 == 关闭；
-  - TestUniTaskDebtExcessDebtFailsClosed：5 Lease 累计欠账 4 → 存活骤降 2 → 通知返回 false、AnomalyCount=1、欠账清零 → 之后按新批次正常走；
-  - TestUniTaskDebtStrictEqualityOnly：3 Lease 欠账 2 → 存活变 2 → 清账重来 → 新批次 2/2 才关。
+- `UniTaskLeaseDebtModel` 每条欠账记录 `Debt` + `LiveAtLastNote`（累计时存活数快照）。
+- `NoteCompletion` 只认**严格 `==`**（`d == liveCount` 才返回 true 批量关闭）；`d > liveCount` → **不关闭**、记 `AnomalyCount`、清该类型欠账（fail-closed）。
+- 存活数在批量收尾前变化（`LiveAtLastNote != liveCount`）→ 清空该类型旧欠账、重新计数；触发这次变化的通知**不计入**新批次（保守）。
+- `Prune` 不再只看存活归零：存活数 != 快照也清（2→1 的陈旧欠账会被清掉）。
+- 诊断事件：`unilease_debt_rebase`（清账重来，带 `rebasesTotal`）、`unilease_debt_anomaly`（超额 fail-closed，带 `anomaliesTotal`）；`trace_map_stats` 增 `uniDebtAnomalies/uniDebtRebases`；`unilease_completion` 行可带 `liveChanged=1` / `ANOMALY=1`。
+- **单测**（`build/tests/0.4.6.34/Program.cs`，新增 4 组 / 28 断言，总计 127 passed）：
+  - `TestUniTaskDebtLiveDropRebaseThenNewBatch`：2 Lease 欠账 1 → 外部关 1 个 → `Prune` 清账 → 新批次 1 Lease 一次关闭（不继承旧欠账）；
+  - `TestUniTaskDebtLiveDropWithoutPruneRebases`：存活 2→1 且未 Prune → 下一次完成通知清账重来（`RebaseCount=1`）、不关 Lease → 新批次严格 == 关闭；
+  - `TestUniTaskDebtExcessDebtFailsClosed`：5 Lease 累计欠账 4 → 存活骤降 2 → 通知返回 false、`AnomalyCount=1`、欠账清零 → 之后按新批次正常走；
+  - `TestUniTaskDebtStrictEqualityOnly`：3 Lease 欠账 2 → 存活变 2 → 清账重来 → 新批次 2/2 才关。
 
 ## 2. 同类型多 Lease 真实并发（GPT 复审 §2）—— 自测入口 + 实机
-- 新增 ResolutionTrace.UniTaskProbe.cs（**仅 DICE_COOP_UNITASK_PROBE=1 且诊断启用时运行一次**，默认关闭；不改任何正式同步行为；需要编译期引用游戏自带 Managed/UniTask.dll，运行期游戏已加载，Private=false 不打包）。
-- **A. 自建同类型两个 Lease 并发**（sync UniTask<int> ProbeYieldAsync，与 AdjustDamage 同一个 AsyncUniTaskMethodBuilder<int>）：
-  - unilease_begin #U1 liveSameType=1 → #U2 liveSameType=2；
-  - 第 1 次完成：liveSameType=2 completionDebt=1（不关）；
-  - 第 2 次完成：liveSameType=2 completionDebt=2 → unilease_end #U1/#U2 双条 match=batch_all_done；
-  - 两条 Lease 都是 scope=unscoped startOrigin=idle:other（探针 idle 调用，符合预期）。
-- **B. 自建状态机异常**：unilease_completion … why=exception via=innermost_sm → unilease_end #U3 why=unilease_terminal:exception match=unique；unitask_probe_exception_observed caught=True ex=InvalidOperationException —— **await 方仍收到异常、没有被吞掉**。
-- **C. 真实游戏状态机 SetException**：反射调用 Combat.Damage.AdjustDamage(null,null,0) 与 DealDamage(null)（null 实参在 MoveNext 第一次解引用即抛，不改游戏状态）→ DamageCallPrefix 建 Lease（#U4/#U5）→ unilease_completion … why=exception via=innermost_sm → unilease_end … why=unilease_terminal:exception match=unique；unitask_probe_real_exception_observed observed=True ex=TargetInvocationException（反射包装的原始异常）。
-- **实机正常对局**（探针开在 A；B 不开）：A 87 次 unilease_begin/end 中 3 条 probe（why=completed ×1 与 why=exception ×2），其余 84 条正常 Damage 链全部 unilease_terminal:completed；B 124/124 全部 completed，uniPeak=1。
+- 新增 `ResolutionTrace.UniTaskProbe.cs`（**仅 `DICE_COOP_UNITASK_PROBE=1` 且诊断启用时运行一次**，默认关闭；不改任何正式同步行为；需要编译期引用游戏自带 `Managed/UniTask.dll`，运行期游戏已加载，`Private=false` 不打包）。
+- **A. 自建同类型两个 Lease 并发**（`async UniTask<int> ProbeYieldAsync`，与 `AdjustDamage` 同一个 `AsyncUniTaskMethodBuilder<int>`）：
+  - `unilease_begin` `#U1` `liveSameType=1` → `#U2` `liveSameType=2`；
+  - 第 1 次完成：`liveSameType=2 completionDebt=1`（不关）；
+  - 第 2 次完成：`liveSameType=2 completionDebt=2` → `unilease_end #U1/#U2` 双条 `match=batch_all_done`；
+  - 两条 Lease 都是 `scope=unscoped startOrigin=idle:other`（探针 idle 调用，符合预期）。
+- **B. 自建状态机异常**：`unilease_completion … why=exception via=innermost_sm` → `unilease_end #U3 why=unilease_terminal:exception match=unique`；`unitask_probe_exception_observed caught=True ex=InvalidOperationException` —— **await 方仍收到异常、没有被吞掉**。
+- **C. 真实游戏状态机 SetException**：反射调用 `Combat.Damage.AdjustDamage(null,null,0)` 与 `DealDamage(null)`（null 实参在 MoveNext 第一次解引用即抛，不改游戏状态）→ `DamageCallPrefix` 建 Lease（`#U4/#U5`）→ `unilease_completion … why=exception via=innermost_sm` → `unilease_end … why=unilease_terminal:exception match=unique`；`unitask_probe_real_exception_observed observed=True ex=TargetInvocationException`（反射包装的原始异常）。
+- **实机正常对局**（探针开在 A；B 不开）：A 87 次 `unilease_begin/end` = 探针自建 3 条（`#U1/#U2` completed、`#U3` exception）+ 探针触发的真实 Damage 状态机 2 条（`#U4/#U5` exception）+ 正常 Damage 82 条（全部 `completed`）；B 124/124 全部 `completed`，`uniPeak=1`。
 - **注意能力边界**：并发验证证明「欠账 1/2 → 2/2 才批量关闭、不会在第 1 次完成时提前关」，仍是**类型级 + 欠账**，不是实例级身份。
 
-## 3. r43 实机（探针运行版 AAB65B7D…，21:53:12 启动、22:02:06 关闭，约 9 分钟）
-归档 uild/incoming/fullauto-0.4.6.36-20270102-2153-r43-probe/（A-host 2,387,376 B  CC3D21E…；B-client 2,821,475 B 33C07CD5…）：
+## 3. r43 实机（探针运行版 `AAB65B7D…`，21:53:12 启动、22:02:06 关闭，约 9 分钟）
+归档 `build/incoming/fullauto-0.4.6.36-20270102-2153-r43-probe/`（A-host 2,387,376 B `0CC3D21E…`；B-client 2,821,475 B `33C07CD5…`）：
 
 | 指标 | A（探针开） | B（无探针） |
 |---|---|---|
@@ -874,18 +874,18 @@ OperationScope #S44  (root=CommandCastCard(Strike), enc=5004#2)
 | unscoped_shared_write | **0** | **0** |
 | 状态不一致 / 状态分叉 | 2 / 0 | 0 / 0 |
 
-- A 的 uniPeak=2、uniOverlap=1 即探针 A（同类型两 Lease 并发）产生；**正常对局仍无同类型并发样本**。
-- A 2 次状态不一致（@#6、@#28）与 r42 同源：同场座位变化（0,1）→ 下一轮重发敌人全量（r28–r31 BattleScope 旧账）；r43 改动只在欠账模型与诊断探针，不影响该路径。
+- A 的 `uniPeak=2、uniOverlap=1` 即探针 A（同类型两 Lease 并发）产生；**正常对局仍无同类型并发样本**。
+- A 2 次状态不一致（@#6、@#28）与 r42 同源：`同场座位变化（0,1）→ 下一轮重发敌人全量`（r28–r31 `BattleScope` 旧账）；r43 改动只在欠账模型与诊断探针，不影响该路径。
 
-## 4. 最终版验证（96C0878E…，22:03:12 启动、22:06:16 关闭，约 3 分钟）
-- 安装日志 ResolutionTrace r43 已启用（173 个挂点…）；探针未开时 **0 条 unitask_probe_ 事件**（默认关闭）。
-- A win 3 / B win 3；unilease_begin/end A **53/53**、B **52/52**，全部 unilease_terminal:completed；uniPeak=1、overlap=0、debt=0、anomalies=0、rebases=0；	ermIgnored A 2 / B 0，hazard=0，allback=0；unscoped_shared_write 0/0；状态不一致 0/0、分叉 0/0。归档 uild/incoming/fullauto-0.4.6.36-20270102-2203-r43-final/。
+## 4. 最终版验证（`96C0878E…`，22:03:12 启动、22:06:16 关闭，约 3 分钟）
+- 安装日志 `ResolutionTrace r43 已启用（173 个挂点…）`；探针未开时 **0 条 `unitask_probe_` 事件**（默认关闭）。
+- A win 3 / B win 3；`unilease_begin/end` A **53/53**、B **52/52**，全部 `unilease_terminal:completed`；`uniPeak=1、overlap=0、debt=0、anomalies=0、rebases=0`；`termIgnored` A 2 / B 0，`hazard=0`，`fallback=0`；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。归档 `build/incoming/fullauto-0.4.6.36-20270102-2203-r43-final/`。
 
 ## 5. 未覆盖 / 限制（如实）
-- 真实 Damage 的 SetException **只在探针的 null 实参路径触发**（反射 TargetInvocationException 包裹），不是正常对局中的真实异常样本；自建 ProbeThrowAsync 的异常是探针自身抛出的 InvalidOperationException。
-- 真实对局中同类型多 Lease 并发仍未出现（uniPeak=1）；并发规则由探针 A + 单测覆盖。
-- unilease_debt_rebase / unilease_debt_anomaly 实机计数均 0（未触发），只由单测覆盖。
-- FillSections（efore==null）、Running-at-cleanup、反制、GameOver 清队、ChooseSession 嵌套仍未测；EnemySync 修复分支不变（独立分支 sync/enemyscaling-fix @ 8799ae）。
+- 真实 Damage 的 `SetException` **只在探针的 null 实参路径触发**（反射 `TargetInvocationException` 包裹），不是正常对局中的真实异常样本；自建 `ProbeThrowAsync` 的异常是探针自身抛出的 `InvalidOperationException`。
+- 真实对局中同类型多 Lease 并发仍未出现（`uniPeak=1`）；并发规则由探针 A + 单测覆盖。
+- `unilease_debt_rebase` / `unilease_debt_anomaly` 实机计数均 0（未触发），只由单测覆盖。
+- `FillSections`（`before==null`）、Running-at-cleanup、反制、GameOver 清队、ChooseSession 嵌套仍未测；`EnemySync` 修复分支不变（独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`）。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。
 
 ---
@@ -896,25 +896,25 @@ OperationScope #S44  (root=CommandCastCard(Strike), enc=5004#2)
 
 **构建**：
 - 探针运行版 `5486373427A1387DB6E7597BB7C79F9A6DFCFCFE89AF7E8BA09627E4EC4C2660`（936,448 B，173 挂点；含探针 D）；
-- 最终交付版 `CFCD0F06DC809D14006E8E71957452B0A4A89C9AE853FC9B1DFE923245A8CFF1`（936,960 B，173 挂点；安装日志 r44；UniTaskLeaseDebt.cs 注释写明 r44 延迟回收代价，使源码与二进制一致）；Core `FB98BE83…` 未变；**141 tests passed**（r43 的 127 + 14 新断言）。
+- 最终交付版 `CFCD0F06DC809D14006E8E71957452B0A4A89C9AE853FC9B1DFE923245A8CFF1`（936,960 B，173 挂点；安装日志 r44；`UniTaskLeaseDebt.cs` 注释写明 r44 延迟回收代价，使源码与二进制一致）；Core `FB98BE83…` 未变；**141 tests passed**（r43 的 127 + 14 新断言）。
 
 ## 1. 延迟回收边界：单测 + 模型注释（GPT 复审 §1）
-- UniTaskLeaseDebt.cs 头部新增 r44 段：明确「存活数变化时丢弃当前完成通知，可能延迟 Lease 回收——如果这条通知恰好是剩余 Lease 自己的终态，它不会立即 unilease_end，而要等 Scope teardown 等后续回收路径（CloseUniLeasesForScope → fallback=1）。这是有意的取舍：宁可暂时留账，也不猜是谁完成了。」
+- `UniTaskLeaseDebt.cs` 头部新增 r44 段：明确「存活数变化时丢弃当前完成通知，可能延迟 Lease 回收——如果这条通知恰好是剩余 Lease 自己的终态，它不会立即 unilease_end，而要等 Scope teardown 等后续回收路径（`CloseUniLeasesForScope` → fallback=1）。这是有意的取舍：宁可暂时留账，也不猜是谁完成了。」
 - 新增 2 组单测（14 断言，127 → 141）：
-  - TestUniTaskDebtDroppedCompletionDelaysUntilFallback：2 live 欠账 1 → 同类型新 Lease 使 live 2→3 → 下一次完成通知被 rebase 丢弃（changed=true，欠账 0）→ 剩余完成通知累计 1/3、2/3 都到不了 3（不关任何 Lease，延迟回收）→ 最终 teardown 兜底 live→0，Prune 清掉陈旧欠账 → 之后新批次 1 live 一次完成正常关闭；
-  - TestUniTaskDebtExternalCloseThenRemainingCompletes：镜像 CloseUniLeasesForScope 的「外部关闭后紧跟 Prune」路径（2→1 与快照不符 → 清账）；剩余 Lease 自己的终态到达时按新批次 live=1 → 1==1 **立即收尾**（此路径不延迟）。
+  - `TestUniTaskDebtDroppedCompletionDelaysUntilFallback`：2 live 欠账 1 → 同类型新 Lease 使 live 2→3 → 下一次完成通知被 rebase 丢弃（`changed=true`，欠账 0）→ 剩余完成通知累计 1/3、2/3 都到不了 3（不关任何 Lease，延迟回收）→ 最终 teardown 兜底 live→0，`Prune` 清掉陈旧欠账 → 之后新批次 1 live 一次完成正常关闭；
+  - `TestUniTaskDebtExternalCloseThenRemainingCompletes`：镜像 `CloseUniLeasesForScope` 的「外部关闭后紧跟 Prune」路径（2→1 与快照不符 → 清账）；剩余 Lease 自己的终态到达时按新批次 live=1 → 1==1 **立即收尾**（此路径不延迟）。
 
 ## 2. 运行期探针 D：存活数变化 → 通知丢弃 → teardown 兜底（实测）
-A 端开 DICE_COOP_UNITASK_PROBE=1（探针运行版），新增 D 段：探针建 #S1，注册 #U6/#U7 两个同类型 Lease 并绑定 #S1，跑 ProbeYieldAsync(11,2) / (12,8)：
-- 	=5.819 第 1 条完成：unilease_completion liveSameType=2 completionDebt=1（不关）；
-- 同刻起第 3 个 Lease #U8（liveSameType=3）；
-- 	=5.829 第 2 条完成：unilease_completion liveSameType=3 completionDebt=0 liveChanged=1(清账重来) + unilease_debt_rebase … rebasesTotal=1 —— **通知被丢弃**；
-- 	=5.832 第 3 条完成：completionDebt=1（live 3，不关）；此时 3 条状态机都已完成，但 #U6/#U7/#U8 全部仍存活（unitask_probe_reclaim_before_fallback）；
-- 	=5.833 CloseUniLeasesForScope(s,"probe_scope_teardown") → 3 条 unilease_end … why=probe_scope_teardown … fallback=1；uniDebtRebases=1、uniDebtAnomalies=0、最后 uniDebtTypes=0。
-- 这条实测完整演示了 GPT 指出的代价：**完成通知被丢弃后 Lease 不会立即回收，最终靠 Scope teardown 兜底**。注意 D 段是探针直接调用 CloseUniLeasesForScope（Scope teardown 的真实函数），不是模拟。
+A 端开 `DICE_COOP_UNITASK_PROBE=1`（探针运行版），新增 D 段：探针建 `#S1`，注册 `#U6/#U7` 两个同类型 Lease 并绑定 `#S1`，跑 `ProbeYieldAsync(11,2)` / `(12,8)`：
+- `t=5.819` 第 1 条完成：`unilease_completion liveSameType=2 completionDebt=1`（不关）；
+- 同刻起第 3 个 Lease `#U8`（`liveSameType=3`）；
+- `t=5.829` 第 2 条完成：`unilease_completion liveSameType=3 completionDebt=0 liveChanged=1(清账重来)` + `unilease_debt_rebase … rebasesTotal=1` —— **通知被丢弃**；
+- `t=5.832` 第 3 条完成：`completionDebt=1`（live 3，不关）；此时 3 条状态机都已完成，但 `#U6/#U7/#U8` 全部仍存活（`unitask_probe_reclaim_before_fallback`）；
+- `t=5.833` `CloseUniLeasesForScope(s,"probe_scope_teardown")` → 3 条 `unilease_end … why=probe_scope_teardown … fallback=1`；`uniDebtRebases=1`、`uniDebtAnomalies=0`、最后 `uniDebtTypes=0`。
+- 这条实测完整演示了 GPT 指出的代价：**完成通知被丢弃后 Lease 不会立即回收，最终靠 Scope teardown 兜底**。注意 D 段是探针直接调用 `CloseUniLeasesForScope`（Scope teardown 的真实函数），不是模拟。
 
-## 3. r44 探针运行（54863734…，22:18:02 启动、22:22:49 关闭，约 4.8 分钟，A/B 各 5 胜）
-归档 uild/incoming/fullauto-0.4.6.36-20270102-2218-r44-probe/（A-host 2,146,938 B F6B1D5F1…；B-client 2,739,681 B 902A0E30…）：
+## 3. r44 探针运行（`54863734…`，22:18:02 启动、22:22:49 关闭，约 4.8 分钟，A/B 各 5 胜）
+归档 `build/incoming/fullauto-0.4.6.36-20270102-2218-r44-probe/`（A-host 2,146,938 B `F6B1D5F1…`；B-client 2,739,681 B `902A0E30…`）：
 
 | 指标 | A（探针开） | B（无探针） |
 |---|---|---|
@@ -924,7 +924,7 @@ A 端开 DICE_COOP_UNITASK_PROBE=1（探针运行版），新增 D 段：探针�
 | unilease_debt_rebase / anomaly | 1 / 0 | 0 / 0 |
 | uniPeak / uniOverlapEvents | 3 / 3 | 1 / 0 |
 | choose_session_begin / end | 13 / 13 | 13 / 13 |
-| cleanup_begin | 5（全 attle_over_cleanup，finishes=1 queued=1 running=0） | 5（同） |
+| cleanup_begin | 5（全 `battle_over_cleanup`，finishes=1 queued=1 running=0） | 5（同） |
 | finish_cancelled | 1 | 5 |
 | unscoped_shared_write | 0 | 0 |
 | 状态不一致 / 分叉 | 1 / 0 | 0 / 0 |
@@ -933,139 +933,187 @@ A 端开 DICE_COOP_UNITASK_PROBE=1（探针运行版），新增 D 段：探针�
 - 正常对局（非探针）**同类型多 Lease 并发仍无样本**（正常部分 uniPeak=1）。
 
 ## 4. 生命周期 P1 覆盖盘点（65 个归档 / 136 份日志全量统计）
-把 r32–r44 所有归档日志按 ev= 聚合（73 种事件），P1 相关真实样本：
-- **有**：cleanup_begin=141 / cleanup_confirmed=141（清队，含 attle_over_cleanup）、inish_cancelled=73、inish_battleover_resolve=71、attle_over_cleanup=4、encounter_end_state=113、choose_session_begin/end=133/133；
-- **零样本**：countered_start=0、inish_keep_running=0、gameover_cleanup=0、cleanup_dropped=0、unknown_removal=0、skipped_invalid=0。
-- 结论：**Running-at-cleanup（inish_keep_running）、反制（countered_start）、GameOver 清队（gameover_cleanup）、skipped_invalid 至今没有真实对局样本**；本轮 r44 只新增了 attle_over_cleanup（A 1 + B 5）与 inish_cancelled 的真实样本，其余仍是「有挂点、无样本」。本轮未为 P1 新增任何挂点或探针。
+把 r32–r44 所有归档日志按 `ev=` 聚合（73 种事件），P1 相关真实样本：
+- **有**：`cleanup_begin=141` / `cleanup_confirmed=141`（清队，含 `battle_over_cleanup`）、`finish_cancelled=73`、`finish_battleover_resolve=71`、`battle_over_cleanup=4`、`encounter_end_state=113`、`choose_session_begin/end=133/133`；
+- **零样本**：`countered_start=0`、`finish_keep_running=0`、`gameover_cleanup=0`、`cleanup_dropped=0`、`unknown_removal=0`、`skipped_invalid=0`。
+- 结论：**Running-at-cleanup（`finish_keep_running`）、反制（`countered_start`）、GameOver 清队（`gameover_cleanup`）、`skipped_invalid` 至今没有真实对局样本**；本轮 r44 只新增了 `battle_over_cleanup`（A 1 + B 5）与 `finish_cancelled` 的真实样本，其余仍是「有挂点、无样本」。本轮未为 P1 新增任何挂点或探针。
+- 注：r44 此处只按事件名聚合、漏了 `reason=` 字段，该口径错误在 r45 已更正（见第十三次诊断 §1）。
 
-## 5. 最终版验证（CFCD0F06…，22:28:46 启动、22:31:28 关闭，约 2.7 分钟，两端探针均未开）
-归档 uild/incoming/fullauto-0.4.6.36-20270102-2228-r44-final2/（A-host 1,153,959 B 89BEDCB6…；B-client 1,392,068 B 708C7AFE…）：
-- 安装日志 ResolutionTrace r44 已启用（173 个挂点…）；**0 条 unitask_probe_ 事件**；
-- A win 3 / B win 3；unilease_begin/end A **30/30**、B **36/36**，全部 unilease_terminal:completed；uniPeak=1、overlap=0、debt=0、anomalies=0、rebases=0；choose_session 8/8 与 8/8；unscoped 0/0；状态不一致 0/0、分叉 0/0。
-- 前一版 FC8A01D3…（同源码，仅缺 UniTaskLeaseDebt.cs 注释）22:23:57–22:27:18 跑过：A unilease 49/49、B 52/52，探针 0；A 1 次状态不一致（@#28，P1 批量伤害应用之后，本地 9/60 vs 对方 5/60，无分叉），r44 未改同步代码，属旧 HP 时序问题；归档 ...-20270102-2223-r44-final/。
+## 5. 最终版验证（`CFCD0F06…`，22:28:46 启动、22:31:28 关闭，约 2.7 分钟，两端探针均未开）
+归档 `build/incoming/fullauto-0.4.6.36-20270102-2228-r44-final2/`（A-host 1,153,959 B `89BEDCB6…`；B-client 1,392,068 B `708C7AFE…`）：
+- 安装日志 `ResolutionTrace r44 已启用（173 个挂点…）`；**0 条 `unitask_probe_` 事件**；
+- A win 3 / B win 3；`unilease_begin/end` A **30/30**、B **36/36**，全部 `unilease_terminal:completed`；`uniPeak=1、overlap=0、debt=0、anomalies=0、rebases=0`；choose_session 8/8 与 8/8；unscoped 0/0；状态不一致 0/0、分叉 0/0。
+- 前一版 `FC8A01D3…`（同源码，仅缺 `UniTaskLeaseDebt.cs` 注释）22:23:57–22:27:18 跑过：A `unilease` 49/49、B 52/52，探针 0；A 1 次状态不一致（@#28，P1 批量伤害应用之后，本地 9/60 vs 对方 5/60，无分叉），r44 未改同步代码，属旧 HP 时序问题；归档 `...-20270102-2223-r44-final/`。
 
 ## 6. 未覆盖 / 限制（如实）
-- **延迟回收**：探针 D 的 teardown 是直接调用真实 CloseUniLeasesForScope；真实对局中「存活数变化 → 通知丢弃 → 等 Scope teardown」的完整自然样本未出现（unilease_debt_rebase 正常对局 0 次）。
+- **延迟回收**：探针 D 的 teardown 是直接调用真实 `CloseUniLeasesForScope`；真实对局中「存活数变化 → 通知丢弃 → 等 Scope teardown」的完整自然样本未出现（`unilease_debt_rebase` 正常对局 0 次）。
 - **同类型多 Lease 并发**：仍只在探针 A/D 出现（正常对局 uniPeak=1）；仍是类型级 + 欠账，不是实例级身份。
-- **P1**：Running-at-cleanup、反制、GameOver 清队、skipped_invalid 仍零样本；ChooseSession 仍单层假设、嵌套未测。
-- **BattleScope 旧问题**：r44 探针轮 A 1 次状态不一致（@#6/#28 类，同场座位变化 → 重发敌人全量），最终版 0/0；属独立同步问题，r44 未动。
-- EnemySync 修复仍在独立分支 sync/enemysync-scaling-fix @ 8799ae，未混入诊断主线。
+- **P1**：Running-at-cleanup、反制、GameOver 清队、`skipped_invalid` 仍零样本（口径更正见 r45）；`ChooseSession` 仍单层假设、嵌套未测。
+- **BattleScope 旧问题**：r44 探针轮 A 1 次状态不一致（@#14，本地 4/132 vs 对方 5/132，前后 `同场座位变化（0,1）→ 重发敌人全量`），最终版 0/0；属独立同步问题，r44 未动。
+- `EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`，未混入诊断主线。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。
 
 ---
 
 # 第十三次诊断（r45，2027-01-02 22:52–23:02）：生命周期 P1 定向取样（反制、Running-at-cleanup）；更正 r44 的 P1 盘点口径
 
-**目的**：按 GPT 对 r44 的复审，r45 不再改 UniTask 模型、不启动 Ticket/ResolutionGroup、不新增挂点（仍 173 个）；只做生命周期 P1 定向取样：① Running-at-cleanup（inish_keep_running）；② 反制（countered_start）；③ 重新核对 GameOver 清队与 skipped_invalid 的真实样本。**新增的只是默认关闭的诊断探针（DICE_COOP_LIFECYCLE_PROBE），未改同步行为、未增挂点。**
+**目的**：按 GPT 对 r44 的复审，r45 不再改 UniTask 模型、不启动 Ticket/ResolutionGroup、不新增挂点（仍 173 个）；只做生命周期 P1 定向取样：① Running-at-cleanup（`finish_keep_running`）；② 反制（`countered_start`）；③ 重新核对 GameOver 清队与 `skipped_invalid` 的真实样本。**新增的只是默认关闭的诊断探针（`DICE_COOP_LIFECYCLE_PROBE`），未改同步行为、未增挂点。**
 
 **构建**：
-- 探针版 `C5D8D8AA346CF57216F4D85EB809782442DFE5BA3A2EDFB7619B14D1C7E69CB5`（939,008 B，173 挂点；counter 探针）；`5DEC38431F91F1C041798841EC628A41A8AA1DFDE8FE8B35552C1033F25091CC`（939,520 B；gameover 探针改为直接调 GameOverAndCleanAllCommand）；
-- 最终交付版 `F1D641916D46A926D7F6CB3D1CB870D552E98B435727DFDF753B52FA0DA514B0`（939,520 B，173 挂点；安装日志 r45；含 ResolutionTrace.LifecycleProbe.cs，默认关闭）；Core `FB98BE83…` 未变；**141 tests passed**（未新增测试，模型未改）。
+- 探针版 `C5D8D8AA346CF57216F4D85EB809782442DFE5BA3A2EDFB7619B14D1C7E69CB5`（939,008 B，173 挂点；counter 探针）；`5DEC38431F91F1C041798841EC628A41A8AA1DFDE8FE8B35552C1033F25091CC`（939,520 B；gameover 探针改为直接调 `GameOverAndCleanAllCommand`）；
+- 最终交付版 `F1D641916D46A926D7F6CB3D1CB870D552E98B435727DFDF753B52FA0DA514B0`（939,520 B，173 挂点；安装日志 r45；含 `ResolutionTrace.LifecycleProbe.cs`，默认关闭）；Core `FB98BE83…` 未变；**141 tests passed**（未新增测试，模型未改）。
 
 ## 1. 先更正 r44 的 P1 盘点口径（重要）
-r44 只按**事件名**聚合，漏掉了 eason= 字段里的终态原因。按 ev|reason 重新聚合 65 个归档 / 136 份日志后：
+r44 只按**事件名**聚合，漏掉了 `reason=` 字段里的终态原因。按 `ev|reason` 重新聚合 65 个归档 / 136 份日志后：
 
 | 路径 | 真实样本 | 说明 |
 |---|---|---|
-| skipped_invalid | **有**：cmd_terminal_inferred|skipped_invalid=4 + cmd_terminal|skipped_invalid=4（共 8） | r40-verify / r43-final / r44-final / r44-final2；均为 CommandIntentionTriggered 的 CheckIsValid=false（意图目标已死） |
-| cleanup_dropped | **有**：cmd_terminal_cleanup|cleanup_dropped=187 + cmd_terminal|cleanup_dropped=228（共 415） | 清队时队列中未执行的命令 |
-| gameover_cleanup | **有**：cleanup_begin|gameover_cleanup=7、cleanup_confirmed|gameover_cleanup=7 | r38-first / r41-first / r43-probe 等（unning=0 finishes=0） |
-| unknown_removal | **有**：115 + 115 = 230 | 主要是 #S1/#S2/#S3 三个 unknown 菜单 Scope |
-| inish_cancelled | **有**：inish_cancelled|battle_over_cleanup=84 | 清队取消排队中的 Finish |
-| inish_battleover_resolve | 71 | BattleOver 立即结算替代路径 |
-| countered_start | **r45 前为 0** | 本轮由探针取得 1 个真实样本（见 §2） |
-| inish_keep_running | **r45 前为 0** | 本轮由探针取得 1 个真实样本（见 §3） |
-| esolver_complete_no_finish | **r45 前为 0** | 本轮随反制样本一并取得（countered=1） |
-| cleanup_begin|battle_over_cleanup | 154（inish_cancelled 84、keepRunning 0） | 普通战斗结束未触及 Running-at-cleanup |
-| cmd_terminal_cleanup|queue_cleared=41 | 41 | 另一条清队原因（非 battle_over/gameover 命名） |
+| `skipped_invalid` | **有**：`cmd_terminal_inferred|skipped_invalid=4` + `cmd_terminal|skipped_invalid=4`（共 8） | r40-verify / r43-final / r44-final / r44-final2；均为 `CommandIntentionTriggered` 的 `CheckIsValid=false`（意图目标已死） |
+| `cleanup_dropped` | **有**：`cmd_terminal_cleanup|cleanup_dropped=187` + `cmd_terminal|cleanup_dropped=228`（共 415） | 清队时队列中未执行的命令 |
+| `gameover_cleanup` | **有**：`cleanup_begin|gameover_cleanup=7`、`cleanup_confirmed|gameover_cleanup=7` | r38-first / r41-first / r43-probe 等（`running=0 finishes=0`） |
+| `unknown_removal` | **有**：115 + 115 = 230 | 主要是 `#S1/#S2/#S3` 三个 unknown 菜单 Scope |
+| `finish_cancelled` | **有**：`finish_cancelled|battle_over_cleanup=84` | 清队取消排队中的 Finish |
+| `finish_battleover_resolve` | 71 | BattleOver 立即结算替代路径 |
+| `countered_start` | **r45 前为 0** | 本轮由探针取得 1 个真实样本（见 §2） |
+| `finish_keep_running` | **r45 前为 0** | 本轮由探针取得 1 个真实样本（见 §3） |
+| `resolver_complete_no_finish` | **r45 前为 0** | 本轮随反制样本一并取得（`countered=1`） |
+| `cleanup_begin|battle_over_cleanup` | 154（`finish_cancelled` 84、`keepRunning` 0） | 普通战斗结束未触及 Running-at-cleanup |
+| `cmd_terminal_cleanup|queue_cleared=41` | 41 | 另一条清队原因（非 battle_over/gameover 命名） |
 
-结论：r44 说的「skipped_invalid / gameover_cleanup 零样本」不成立，是统计口径问题；真正零样本的是 countered_start、inish_keep_running、esolver_complete_no_finish。
+结论：r44 说的「`skipped_invalid` / `gameover_cleanup` 零样本」不成立，是统计口径问题；真正零样本的是 `countered_start`、`finish_keep_running`、`resolver_complete_no_finish`。
 
-## 2. 反制路径（countered_start）—— 探针 + 实机
-- 新增 ResolutionTrace.LifecycleProbe.cs（默认关闭，仅 DICE_COOP_LIFECYCLE_PROBE 含对应 token 且诊断启用时运行一次；不改同步行为）。
-- token counter_at_resolve：在 CommandResolveCard.Execute 前缀、resolve 帧建立之后，反射调用该卡片的**真实** CardBase.CardBeenCountered()。随后 Execute 自己检查 IsCardCountered() 为真，走游戏真实反制分支（wait CardBeenCountered() → 不创建 CommandCardFinish → 返回）。
-- 实测（`C5D8D8AA…`，A 开探针 / B 不开，22:52:01 启动、22:53:58 关闭，各 2 胜；归档 uild/incoming/fullauto-0.4.6.36-20270102-2252-r45-counter/，A 799,031 B 95198189…、B 878,671 B 5C9CE9B0…）：
-  - lifecycle_probe_counter_inject card=StoneAxe resolve=4e27f146
-  - countered_start id=1 … card=StoneAxe enc=5000#1 dur=0.003 (等 CommandFinished 收口)（CounteredPrefix 命中 resolve 帧）
-  - esolver_complete_no_finish id=1 … countered=1 dur=0.751 hpOps=0 scope=#S18
-  - rame_closed id=1 … terminal=resolver_countered … hpEvents=0 hpSet=0 hpDelta=0 hpApply=1 controlSends=1
-  - cmd_terminal type=CommandResolveCard scope=#S18 reason=completed
-  - A/B 各 2 胜、状态不一致 0/0、分叉 0/0；unilease A16/16、B12/12 全 completed。
-- 说明：反制是**探针注入**（受控入口，与 r43 的 UniTask 探针同性质），不是正常对局自然遇到会反制的敌人（历史归档里 EnemyIntentionCounterSpell 仅出现 3 次，且未产生 countered_start）；但它走的是游戏自己的 IsCardCountered() 分支、真实 CardBeenCountered/CounteredPrefix/esolver_complete_no_finish/esolver_countered 收口链。
+## 2. 反制路径（`countered_start`）—— 探针 + 实机
+- 新增 `ResolutionTrace.LifecycleProbe.cs`（默认关闭，仅 `DICE_COOP_LIFECYCLE_PROBE` 含对应 token 且诊断启用时运行一次；不改同步行为）。
+- token `counter_at_resolve`：在 `CommandResolveCard.Execute` 前缀、resolve 帧建立之后，反射调用该卡片的**真实** `CardBase.CardBeenCountered()`。随后 `Execute` 自己检查 `IsCardCountered()` 为真，走游戏真实反制分支（`await CardBeenCountered()` → 不创建 `CommandCardFinish` → 返回）。
+- 实测（`C5D8D8AA…`，A 开探针 / B 不开，22:52:01 启动、22:53:58 关闭，各 2 胜；归档 `build/incoming/fullauto-0.4.6.36-20270102-2252-r45-counter/`，A 799,031 B `95198189…`、B 878,671 B `5C9CE9B0…`）：
+  - `lifecycle_probe_counter_inject card=StoneAxe resolve=4e27f146`
+  - `countered_start id=1 … card=StoneAxe enc=5000#1 dur=0.003 (等 CommandFinished 收口)`（CounteredPrefix 命中 resolve 帧）
+  - `resolver_complete_no_finish id=1 … countered=1 dur=0.751 hpOps=0 scope=#S18`
+  - `frame_closed id=1 … terminal=resolver_countered … hpEvents=0 hpSet=0 hpDelta=0 hpApply=1 controlSends=1`
+  - `cmd_terminal type=CommandResolveCard scope=#S18 reason=completed`
+  - A/B 各 2 胜、状态不一致 0/0、分叉 0/0；`unilease` A16/16、B12/12 全 completed。
+- 说明：反制是**探针注入**（受控入口，与 r43 的 UniTask 探针同性质），不是正常对局自然遇到会反制的敌人（历史归档里 `EnemyIntentionCounterSpell` 仅出现 3 次，且未产生 `countered_start`）；但它走的是游戏自己的 `IsCardCountered()` 分支、真实 `CardBeenCountered`/`CounteredPrefix`/`resolver_complete_no_finish`/`resolver_countered` 收口链。
 
-## 3. Running-at-cleanup（inish_keep_running）—— 探针 + 实机
-- token gameover_at_finish：在 CommandCardFinish.Execute 前缀（Finish 正在执行、仍在队列中）调用真实 PlayerCommandHandler.GameOverAndCleanAllCommand()（即 CommandGameOver.GameOver() 内部那一句；
-ew CommandGameOver() 会被插件 DeathSync.GameOverPrefix 在联机队友活着时**有意拦截**，所以直接调同一清理方法）。
-- 实测（`5DEC3843…`，A 开探针 / B 不开，22:56:52 启动、22:58:38 关闭，各 2 胜；归档 uild/incoming/fullauto-0.4.6.36-20270102-2256-r45-gameover/，A 679,418 B FA9E6369…、B 697,479 B 79CD3BE0…）：
-  - inish_execute_start id=1 … card=StoneAxe … state=running scope=#S18
-  - lifecycle_probe_gameover_inject finishObj=06635ea2 via=PlayerCommandHandler.GameOverAndCleanAllCommand
-  - cleanup_candidate id=1 … reason=gameover_cleanup … executing=1 inQueue=1 state=finish_running
-  - cleanup_begin id=1 reason=gameover_cleanup finishes=1 queuedUnstarted=0 running=1 queueLen=1
-  - inish_keep_running id=1 … card=StoneAxe … reason=gameover_cleanup inQueue=0 executing=1
-  - cleanup_confirmed id=1 reason=gameover_cleanup observed=1 cancelled=0 keepRunning=1 stillQueued=0 alreadyTerminal=0 unmapped=0 queueLenAfter=0 executingIsFinish=1 openFrames=1
-  - 之后该 Finish **继续跑完**：inish_complete id=1 … hpOps=1 hpDelta=1 controlSends=2 scope=#S18 → rame_closed id=1 terminal=finish_complete → cmd_terminal type=CommandCardFinish scope=#S18 reason=completed
-  - A cleanup_begin=3（gameover_cleanup running=1 ×1、attle_over_cleanup finishes=1 queued=1 ×1、attle_over_cleanup finishes=0 ×1）、inish_keep_running=1、inish_complete=4、inish_cancelled=1、cmd_terminal_cleanup=7；B inish_keep_running=0；A 状态不一致 1（@#8，本地 3/60 vs 对方「敌=分场」，前后 同场座位变化(0,1)→重发敌人全量）/ 分叉 0。
-- 这验证了 inish_keep_running 分支：清队时正在执行的 Finish 不被取消、继续完成，且之后正常收口。
+## 3. Running-at-cleanup（`finish_keep_running`）—— 探针 + 实机
+- token `gameover_at_finish`：在 `CommandCardFinish.Execute` 前缀（Finish 正在执行、仍在队列中）调用真实 `PlayerCommandHandler.GameOverAndCleanAllCommand()`（即 `CommandGameOver.GameOver()` 内部那一句；`new CommandGameOver()` 会被插件 `DeathSync.GameOverPrefix` 在联机队友活着时**有意拦截**，所以直接调同一清理方法）。
+- 实测（`5DEC3843…`，A 开探针 / B 不开，22:56:52 启动、22:58:38 关闭，各 2 胜；归档 `build/incoming/fullauto-0.4.6.36-20270102-2256-r45-gameover/`，A 679,418 B `FA9E6369…`、B 697,479 B `79CD3BE0…`）：
+  - `finish_execute_start id=1 … card=StoneAxe … state=running scope=#S18`
+  - `lifecycle_probe_gameover_inject finishObj=06635ea2 via=PlayerCommandHandler.GameOverAndCleanAllCommand`
+  - `cleanup_candidate id=1 … reason=gameover_cleanup … executing=1 inQueue=1 state=finish_running`
+  - `cleanup_begin id=1 reason=gameover_cleanup finishes=1 queuedUnstarted=0 running=1 queueLen=1`
+  - `finish_keep_running id=1 … card=StoneAxe … reason=gameover_cleanup inQueue=0 executing=1`
+  - `cleanup_confirmed id=1 reason=gameover_cleanup observed=1 cancelled=0 keepRunning=1 stillQueued=0 alreadyTerminal=0 unmapped=0 queueLenAfter=0 executingIsFinish=1 openFrames=1`
+  - 之后该 Finish **继续跑完**：`finish_complete id=1 … hpOps=1 hpDelta=1 controlSends=2 scope=#S18` → `frame_closed id=1 terminal=finish_complete` → `cmd_terminal type=CommandCardFinish scope=#S18 reason=completed`
+  - A `cleanup_begin=3`（`gameover_cleanup running=1 ×1`、`battle_over_cleanup finishes=1 queued=1 ×1`、`battle_over_cleanup finishes=0 ×1`）、`finish_keep_running=1`、`finish_complete=4`、`finish_cancelled=1`、`cmd_terminal_cleanup=7`；B `finish_keep_running=0`；A 状态不一致 1（@#8，本地 3/60 vs 对方「敌=分场」，前后 `同场座位变化(0,1)→重发敌人全量`）/ 分叉 0。
+- 这验证了 `finish_keep_running` 分支：清队时正在执行的 Finish 不被取消、继续完成，且之后正常收口。
 
 ## 4. 最终版验证（`F1D64191…`，939,520 B，22:59:39 启动、23:02:21 关闭，约 2.7 分钟，两端探针均未开）
-归档 uild/incoming/fullauto-0.4.6.36-20270102-2259-r45-final/（A-host 1,390,155 B  58DCCB3…；B-client 1,477,191 B 8D53420C…）：
-- 安装日志 ResolutionTrace r45 已启用（173 个挂点…）；**0 条 lifecycle_probe_ / unitask_probe_ 事件**（默认关闭）。
-- A/B 各 3 胜；unilease_begin/end A **53/53**、B **48/48**，全部 unilease_terminal:completed；choose_session 8/8 与 6/6；unscoped_shared_write 0/0；A 状态不一致 1（@#8，本地 7/60 vs 对方 10/60，前后 同场座位变化(0,1)）/ 分叉 0，B 0/0。
-- 归档的 counter / gameover 探针轮为中间构建（C5D8D8AA…、5DEC3843…），与最终版仅差安装日志标签文本。
+归档 `build/incoming/fullauto-0.4.6.36-20270102-2259-r45-final/`（A-host 1,390,155 B `058DCCB3…`；B-client 1,477,191 B `8D53420C…`）：
+- 安装日志 `ResolutionTrace r45 已启用（173 个挂点…）`；**0 条 `lifecycle_probe_` / `unitask_probe_` 事件**（默认关闭）。
+- A/B 各 3 胜；`unilease_begin/end` A **53/53**、B **48/48**，全部 `unilease_terminal:completed`；choose_session 8/8 与 6/6；`unscoped_shared_write` 0/0；A 状态不一致 1（@#8，本地 7/60 vs 对方 10/60，前后 `同场座位变化(0,1)`）/ 分叉 0，B 0/0。
+- 归档的 counter / gameover 探针轮为中间构建（`C5D8D8AA…`、`5DEC3843…`），与最终版仅差安装日志标签文本。
 
 ## 5. 未覆盖 / 限制（如实）
-- counter_at_resolve 与 gameover_at_finish 都是**探针注入**的受控样本：反制走的是游戏真实 IsCardCountered() 分支；GameOver 清队调的是真实 GameOverAndCleanAllCommand()，但**绕过了**被插件 DeathSync.GameOverPrefix 有意拦截的 
-ew CommandGameOver() 构造链（联机下该构造本就被拦，属设计行为）。
+- `counter_at_resolve` 与 `gameover_at_finish` 都是**探针注入**的受控样本：反制走的是游戏真实 `IsCardCountered()` 分支；GameOver 清队调的是真实 `GameOverAndCleanAllCommand()`，但**绕过了**被插件 `DeathSync.GameOverPrefix` 有意拦截的 `new CommandGameOver()` 构造链（联机下该构造本就被拦，属设计行为）。
 - 正常对局里仍没有自然出现的反制或 Running-at-cleanup 样本；两者出现频率未知。
-- 未新增挂点、未改 UniTask 模型、未改同步行为；EnemySync 修复仍在独立分支 sync/enemysync-scaling-fix @ 8799ae。
+- 未新增挂点、未改 UniTask 模型、未改同步行为；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
 - BattleScope 旧问题仍在（r45 探针轮与最终版 A 各 1 次不一致），属独立同步问题。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。
 
 ---
 
-# 第十四次诊断（r46，2027-01-02 23:11–23:21）：反制探针改为仅置 _isCountered 标记（不调用游戏方法）；修正两处过期注释；BattleScope 旧账独立分析
+# 第十四次诊断（r46，2027-01-02 23:11–23:21）：反制探针改为仅置 `_isCountered` 标记（不调用游戏方法）；修正两处过期注释；BattleScope 旧账独立分析
 
-**目的**：按 GPT 对 r45 的复审：① 核实并修正反制探针是否重复执行 CardBeenCountered()；② 修正 gameover_at_finish 的过期注释；③ 把 BattleScope 座位变化后的敌人全量重发问题作为独立同步问题分析。**不改 UniTask 模型、不新增挂点（仍 173 个）、不改同步行为。**
+**目的**：按 GPT 对 r45 的复审：① 核实并修正反制探针是否重复执行 `CardBeenCountered()`；② 修正 `gameover_at_finish` 的过期注释；③ 把 BattleScope 座位变化后的敌人全量重发问题作为独立同步问题分析。**不改 UniTask 模型、不新增挂点（仍 173 个）、不改同步行为。**
 
-**构建**：最终交付版 `8457A042DE741691092B96545511336FCD1C9072DC94569A9224F7E561CD7C79`（939,520 B，173 挂点；安装日志 r46；counter_at_resolve 已改为仅置标记）；Core `FB98BE83…` 未变；**141 tests passed**。
+**构建**：最终交付版 `8457A042DE741691092B96545511336FCD1C9072DC94569A9224F7E561CD7C79`（939,520 B，173 挂点；安装日志 r46；`counter_at_resolve` 已改为仅置标记）；Core `FB98BE83…` 未变；**141 tests passed**。
 
 ## 1. 反制探针「重复调用 CardBeenCountered」核查（GPT 复审 §2）
 - **两个同名但不同类的方法**（游戏反编译源码）：
-  - Card.CardBase.CardBeenCountered()：public void，同步，只有 if (RuleManager.Instance.ContainSpecialStrategy("CardCantBeCountered", …)) alterStrategy.AlterFeedBack(); else _isCountered = true;；
-  - Command.CommandResolveCard.CardBeenCountered()：private async UniTask，是反制动画/音效/换位置/ResetCountered() 的那一大段。
-- CommandResolveCard.Execute 里 if (_card.IsCardCountered()) { await CardBeenCountered(); return; } 调的是**自己的** private async 版本；r45 探针反射 card.GetType().GetMethod("CardBeenCountered") 调的是 CardBase 的 void 版本。**所以 r45 并没有把同一个方法执行两次**，wait 的也是另一份方法，不存在未观察的 awaitable。
-- **但仍按复审建议收紧**：r46 的 counter_at_resolve 不再调用任何游戏方法，只反射 CardBase._isCountered（private bool）并 SetValue(card, true)；随后原始 Execute 自己检查 IsCardCountered() 为真，走且仅走一次游戏真实反制分支。这样也避开了 CardCantBeCountered 策略分支的额外 AlterFeedBack() 副作用。
-- 实测（`8457A042…`，23:11:03 启动、23:12:43 关闭，A 开探针/B 不开，各 2 胜；归档 build/incoming/fullauto-0.4.6.36-20270102-2311-r46-counter/，A 580,636 B 6BA04986…、B 652,847 B 371326DB…）：
-  - lifecycle_probe_counter_inject … note=r46 探针仅置 CardBase._isCountered=true（不调用游戏方法）…
-  - countered_start id=1 card=StoneAxe enc=5000#1（CounteredPrefix 命中 resolve 帧）
-  - esolver_complete_no_finish id=1 countered=1 scope=#S18
-  - rame_closed id=1 terminal=resolver_countered
-  - cmd_terminal type=CommandResolveCard scope=#S18 reason=completed
-  - A unilease 13/13、B 12/12；状态不一致 0/0、分叉 0/0。
+  - `Card.CardBase.CardBeenCountered()`：`public void`，同步，只有 `if (RuleManager.Instance.ContainSpecialStrategy("CardCantBeCountered", …)) alterStrategy.AlterFeedBack(); else _isCountered = true;`；
+  - `Command.CommandResolveCard.CardBeenCountered()`：`private async UniTask`，是反制动画/音效/换位置/`ResetCountered()` 的那一大段。
+- `CommandResolveCard.Execute` 里 `if (_card.IsCardCountered()) { await CardBeenCountered(); return; }` 调的是**自己的** private async 版本；r45 探针反射 `card.GetType().GetMethod("CardBeenCountered")` 调的是 `CardBase` 的 void 版本。**所以 r45 并没有把同一个方法执行两次**，`await` 的也是另一份方法，不存在未观察的 awaitable。
+- **但仍按复审建议收紧**：r46 的 `counter_at_resolve` 不再调用任何游戏方法，只反射 `CardBase._isCountered`（`private bool`）并 `SetValue(card, true)`；随后原始 `Execute` 自己检查 `IsCardCountered()` 为真，走且仅走一次游戏真实反制分支。这样也避开了 `CardCantBeCountered` 策略分支的额外 `AlterFeedBack()` 副作用。
+- 实测（`8457A042…`，23:11:03 启动、23:12:43 关闭，A 开探针/B 不开，各 2 胜；归档 `build/incoming/fullauto-0.4.6.36-20270102-2311-r46-counter/`，A 580,636 B `6BA04986…`、B 652,847 B `371326DB…`）：
+  - `lifecycle_probe_counter_inject … note=r46 探针仅置 CardBase._isCountered=true（不调用游戏方法）…`
+  - `countered_start id=1 card=StoneAxe enc=5000#1`（CounteredPrefix 命中 resolve 帧）
+  - `resolver_complete_no_finish id=1 countered=1 scope=#S18`
+  - `frame_closed id=1 terminal=resolver_countered`
+  - `cmd_terminal type=CommandResolveCard scope=#S18 reason=completed`
+  - A `unilease` 13/13、B 12/12；状态不一致 0/0、分叉 0/0。
 
-## 2. gameover_at_finish 注释修正（GPT 复审 §4）
-- ResolutionTrace.LifecycleProbe.cs 顶部 XML 注释与 ResolutionTrace.cs 两处调用点注释，原先仍写「通过反射调用真实 
-ew CommandGameOver()」，实际实现是直接调 PlayerCommandHandler.GameOverAndCleanAllCommand()（因为联机队友活着时 
-ew CommandGameOver() 会被插件 DeathSync.GameOverPrefix 有意拦截）。r46 已全部改成实际实现。
-- 回归（`8457A042…`，23:13:03 启动、23:14:40 关闭，A 开探针/B 不开，各 2 胜；归档 ...-20270102-2313-r46-gameover/，A 572,421 B A5EB03C1…、B 584,426 B 559AACE3…）：inish_execute_start id=1 state=running → lifecycle_probe_gameover_inject via=PlayerCommandHandler.GameOverAndCleanAllCommand → cleanup_begin reason=gameover_cleanup finishes=1 running=1 → inish_keep_running id=1 executing=1 → cleanup_confirmed keepRunning=1 → inish_complete id=1；行为与 r45 一致。A 状态不一致 1（@#3，本地 3/40 vs 对方「敌=分场」，前后 同场座位变化(0)→(0,1)）/ 分叉 0。
+## 2. `gameover_at_finish` 注释修正（GPT 复审 §4）
+- `ResolutionTrace.LifecycleProbe.cs` 顶部 XML 注释与 `ResolutionTrace.cs` 两处调用点注释，原先仍写「通过反射调用真实 `new CommandGameOver()`」，实际实现是直接调 `PlayerCommandHandler.GameOverAndCleanAllCommand()`（因为联机队友活着时 `new CommandGameOver()` 会被插件 `DeathSync.GameOverPrefix` 有意拦截）。r46 已全部改成实际实现。
+- 回归（`8457A042…`，23:13:03 启动、23:14:40 关闭，A 开探针/B 不开，各 2 胜；归档 `...-20270102-2313-r46-gameover/`，A 572,421 B `A5EB03C1…`、B 584,426 B `559AACE3…`）：`finish_execute_start id=1 state=running` → `lifecycle_probe_gameover_inject via=PlayerCommandHandler.GameOverAndCleanAllCommand` → `cleanup_begin reason=gameover_cleanup finishes=1 running=1` → `finish_keep_running id=1 executing=1` → `cleanup_confirmed keepRunning=1` → `finish_complete id=1`；行为与 r45 一致。A 状态不一致 1（@#3，本地 3/40 vs 对方「敌=分场」，前后 `同场座位变化(0)→(0,1)`）/ 分叉 0。
 
 ## 3. 最终版回归（`8457A042…`，23:19:13 启动、23:21:39 关闭，约 2.4 分钟，两端探针均未开）
-归档 uild/incoming/fullauto-0.4.6.36-20270102-2319-r46-final/（A-host 1,124,904 B 80F6550A…；B-client 1,229,875 B 359A7542…）：
-- 安装日志 ResolutionTrace r46 已启用（173 个挂点…）；**0 条 lifecycle_probe_ / unitask_probe_ 事件**。
-- A/B 各 2 胜；unilease_begin/end A **37/37**、B **25/25** 全 unilease_terminal:completed；choose_session 6/6 与 6/6；unscoped_shared_write 0/0；状态不一致 0/0、分叉 0/0。
+归档 `build/incoming/fullauto-0.4.6.36-20270102-2319-r46-final/`（A-host 1,124,904 B `80F6550A…`；B-client 1,229,875 B `359A7542…`）：
+- 安装日志 `ResolutionTrace r46 已启用（173 个挂点…）`；**0 条 `lifecycle_probe_` / `unitask_probe_` 事件**。
+- A/B 各 2 胜；`unilease_begin/end` A **37/37**、B **25/25** 全 `unilease_terminal:completed`；choose_session 6/6 与 6/6；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。
 
 ## 4. BattleScope 旧账：独立分析（r46 未改同步，仅取证）
-- 现象（r45 最终版 @#8、r46 gameover 轮 @#3 等）：A 端日志反复出现 同场座位变化（0）→ 下一轮重发敌人全量 紧接 同场座位变化（0,1）→ …，随后报「状态不一致」；对方 : 敌=分场 说明采样时 BattleScope.CountWithMe < RosterCount（即 A 认为 B 不在同一场），而本地仍有怪。
-- 已核实的链路：
-  - 座签来自 EnemySync.Tick 的 BattleScope.InBattleSeats()（按 PlayerStateSync 心跳里的 InBattle==1 && BattleId==myId 过滤，另加 NodeIndex==myId 兜底）；
-  - B 侧心跳的 InBattle = EnemySync.AnyEnemy ? 1 : 0、BattleId = AnyEnemy ? SafeNodeIndex() : -1（PlayerStateSync.Capture）——**AnyEnemy 是瞬时快照**；
-  - 战斗开始/结束、地图切换、MapEngage 瞬间，B 侧 AnyEnemy 会短暂为 false，心跳发出 InBattle=0/BattleId=-1 → A 的 InBattleSeats() 少一个座位 → 座签 (0,1)→(0)；下一心跳恢复后又 (0)→(0,1) → 每次都 _lastSent="" 触发全量重发。
-  - 全量重发本身是 Sync.Send(EnemyStateAction)（**非定序 Control 通道**），而 HP 增量走 SendOrdered（定序）；两者交错时全量可能把在途 delta 覆盖/重复 → 采样时刻两端 HP 不同 → 「状态不一致」。
-- 结论：这是**独立于诊断的同步问题**（心跳 InBattle 瞬时抖动 → 座签抖动 → 非定序全量重发与定序增量交错）。r46 未修（按复审要求不并入 UniTask/诊断主线），留待单独同步修复；可能方向：座签去抖/迟滞、或全量重发也走定序/或把「刚离开战斗」的心跳宽限一拍。
-- 注：46 final 与 46 counter 两轮状态不一致 0/0；46 gameover 轮 1 次（@#3，敌=分场），仍属该旧账。
+- 现象（r45 最终版 @#8、r46 gameover 轮 @#3 等）：A 端日志反复出现 `同场座位变化（0）→ 下一轮重发敌人全量` 紧接 `同场座位变化（0,1）→ …`，随后报「状态不一致」；`对方 : 敌=分场` 说明采样时 `BattleScope.CountWithMe < RosterCount`（即 A 认为 B 不在同一场），而本地仍有怪。
+- 已核实的链路（r47 更正：`InBattleSeats()` **没有** `NodeIndex` 兜底，只有 `SameBattleAs()` 有——两者是不同路径）：
+  - 座签来自 `EnemySync.Tick` 的 `BattleScope.InBattleSeats()`（**严格**按 `PlayerStateSync` 心跳里的 `InBattle==1 && BattleId==myId` 过滤，**没有** `NodeIndex` 兜底——`NodeIndex` 兜底只在 `SameBattleAs()` 里，那是接收报文时的另一条判断路径）；
+  - B 侧心跳的 `InBattle = EnemySync.AnyEnemy ? 1 : 0`、`BattleId = AnyEnemy ? SafeNodeIndex() : -1`（`PlayerStateSync.Capture`）——**`AnyEnemy` 是瞬时快照**；
+  - 战斗开始/结束、地图切换、`MapEngage` 瞬间，B 侧 `AnyEnemy` 会短暂为 false，心跳发出 `InBattle=0/BattleId=-1` → A 的 `InBattleSeats()` 少一个座位 → 座签 `(0,1)→(0)`；下一心跳恢复后又 `(0)→(0,1)` → 每次都 `_lastSent=""` 触发全量重发。
+  - 全量重发本身是 `Sync.Send(EnemyStateAction)`（**非定序 Control 通道**），而 HP 增量走 `SendOrdered`（定序）；两者交错时全量可能把在途 delta 覆盖/重复 → 采样时刻两端 HP 不同 → 「状态不一致」。
+- 结论：这是**独立于诊断的同步问题**（心跳 `InBattle` 瞬时抖动 → 座签抖动 → 非定序全量重发与定序增量交错）。r46 未修（按复审要求不并入 UniTask/诊断主线），留待单独同步修复；可能方向：座签去抖/迟滞、或全量重发也走定序/或把「刚离开战斗」的心跳宽限一拍。
+- 注：`r46 final` 与 `r46 counter` 两轮状态不一致 0/0；`r46 gameover` 轮 1 次（@#3，`敌=分场`），仍属该旧账。
 
 ## 5. 未覆盖 / 限制（如实）
 - 反制、Running-at-cleanup 仍为**探针注入**的受控样本；正常对局自然出现频率未知。
-- r46 未改 UniTask 模型、未新增挂点、未改同步行为；EnemySync 修复仍在独立分支 sync/enemysync-scaling-fix @ 8799ae。
+- r46 未改 UniTask 模型、未新增挂点、未改同步行为；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
 - BattleScope 旧账未修，仅分析。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。
+
+---
+
+# 第十五次诊断（r47，2027-01-02 23:32–23:39）：`_isCountered` 反射定位加固（逐级 BaseType + 回读）；BattleScope 竞态从「假设」变为日志实证
+
+**目的**：按 GPT 对 r46 的复审：① 加固 `_isCountered` 的反射字段定位（逐级 BaseType，不依赖派生类运行时类型）并回读确认；② 更正 findings 中把 `InBattleSeats()` 与 `SameBattleAs()` 混写的描述；③ 同步线（单独分析，不改同步代码）：追踪一笔具体 HP 增量的发送/接收/应用顺序，验证全量快照是否真的覆盖了它。**不改 UniTask 模型、不新增挂点（仍 173 个）、不改同步行为。**
+
+**构建**：最终交付版 `B8A82F624A0480E0AE37EC6C4DB5FC63D66F7F95DB406EF88A987E80166B1228`（940,544 B，173 挂点；安装日志 r47；`counter_at_resolve` 逐级 BaseType + 回读）；Core `FB98BE83…` 未变；**141 tests passed**。
+
+## 1. `_isCountered` 反射定位加固（GPT 复审 §1）
+- r46 的 `card.GetType().GetField("_isCountered", NonPublic|Instance)` 不返回基类 private 字段（若运行时对象是派生类就找不到）。r47 改为 `FindInstanceFieldInHierarchy`：从 `card.GetType()` 逐级 `BaseType`（`DeclaredOnly`）查找，记录声明类型 `declType`；`SetValue(card, true)` 后再 `GetValue` 回读确认 `true`，否则记 `lifecycle_probe_error` 并中止；成功时多打一条 `lifecycle_probe_counter_verify`。
+- 实测（`B8A82F62…`，23:32:18 启动、23:34:40 关闭，A 开探针/B 不开，各 3 胜；归档 `build/incoming/fullauto-0.4.6.36-20270102-2332-r47-counter/`，A 1,117,270 B `9AE57EDE…`、B 1,092,774 B `DD392ECE…`）：
+  - `lifecycle_probe_counter_inject … card=Javelin runtimeType=CardBase declType=CardBase resolve=ec45a4ca note=r47 探针仅置 CardBase._isCountered=true（不调用游戏方法；逐级 BaseType 定位并回读确认）…`
+  - `lifecycle_probe_counter_verify … card=Javelin declType=CardBase _isCountered=true (readback ok)`
+  - `countered_start id=1 card=Javelin enc=5000#1` → `resolver_complete_no_finish id=1 countered=1 scope=#S18` → `frame_closed id=1 terminal=resolver_countered` → `cmd_terminal type=CommandResolveCard reason=completed`
+  - A `unilease` 26/26、B 17/17；状态不一致 0/0、分叉 0/0。
+  - 注：本轮卡牌运行时类型就是 `CardBase`（`runtimeType=CardBase`），所以没有真正走到「派生类」分支；但查找路径已不依赖具体类型，`declType` 字段可核对声明类型。
+
+## 2. 更正 `InBattleSeats()` 与 `SameBattleAs()` 的描述（GPT 复审 §3）
+- r46 findings 写的「`InBattleSeats()` 按心跳 `InBattle==1 && BattleId==myId` 过滤，另加 `NodeIndex==myId` 兜底」是**错的**：`BattleScope.InBattleSeats()`（`BattleScope.cs` 60–70 行）**严格**按 `InBattle==1 && BattleId==myId` 过滤，**没有** `NodeIndex` 兜底；`NodeIndex` 兜底只在 `SameBattleAs()`（接收报文时判断「是不是同场」）里。
+- r47 已改正 r46 findings 与 HANDOFF §35.4 的该句。两条路径的区别：
+  - **座签计算**（`EnemySync.Tick` → `BattleScope.InBattleSeats()`）：严格 `InBattle==1 && BattleId==myId`；心跳一旦 `InBattle=0` 就少一个座位 → 座签抖动 → `_lastSent=""` → 全量重发。
+  - **报文接收**（`EnemySync.ApplyRemote` 等 → `BattleScope.SameBattleAs()`）：`InBattle==1 && BattleId==myId` **或** `NodeIndex==myId` 兜底 → 容错更强。
+
+## 3. BattleScope 竞态：全量快照覆盖在途增量（日志实证，GPT 复审 §3）
+r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 10/60）的完整时间线（A=房主、B=客机）：
+
+| 时刻（A 日志 / B 日志） | 事件 |
+|---|---|
+| A 23:00:50.306 | A `host_snapshot_send len=84`，`广播敌人状态：1:0,6,4/60`（A 当时本机 10/60） |
+| B 23:00:50.321 | B 自己的 `CommandTriggeredRelic` 伤害触发：`hp_event_produced he=9 kind=deltaBatch deltas=1:3` → `hp_delta_batch_sent` → 本地 `段血 0,3,4 → 0,6,4（总 10/60）` |
+| B 23:00:50.321 | **同一毫秒** B 收到 A 的全量快照并应用（`段血 0,3,4 → 0,6,4`）——B 刚写下的 `0,6,4` 被 A 的旧快照覆盖（A 发快照时尚未应用 B 的 Δ3） |
+| A 23:00:50.338 | A 才收到 B 的 Δ3 并应用：`hp_event_received kind=deltaBatch from=1 … Applied`，A 本地变 7/60（10−3） |
+| A 23:00:50.721 | A 报 `状态不一致 @#8`：本地 7/60（已应用 B 的 Δ3）vs 对方 10/60（B 被 A 的旧全量覆盖后停在 10/60） |
+
+- **结论**：全量快照走 `Sync.Send(EnemyStateAction)`（**非定序 Control** 通道，`IsValueKind(23)=true` 走 LWW），而 HP 增量走 `SubmitAction` 的**定序**通道（kind 40/42）。全量快照**确实覆盖**了在途的增量——这不是假设，是 r45 日志里时间戳与段血值的直接对应。
+- **两道闸门为什么没拦住**（GPT 点名）：
+  - `CmdBusy()` 在 A 发全量的那一刻**必然为 false**（`EnemySync.Tick` 第 1251 行 `if (CmdBusy() || CommandSync.ApplyingRemote) return;`——若为 true 根本不会发出全量）；A 的 23:00:50.321 周期日志也写着 `命令忙=0 在途=0`。B 的 `CommandTriggeredRelic` 已在 B 侧执行完，但它的 Δ3 还在网络上，A 的 `CmdBusy()` 只看本地命令队列，看不到在途远端有序动作；
+  - `CommandSync.ApplyingRemote` 只在应用**命令/出牌/意图/镜像**时置位（`CastSync`、`CommandMirror`、`CommandSync`、`IntentionSync`、`RequestCast`、`TurnGate`），**HP 增量（kind 40/42）的应用不经过它**——所以它也不覆盖「在途 HP 增量」。
+  - 即：**没有机制**知道「网络上还有一笔我该先收到的 HP 增量」，全量快照就发出去了。
+- **修法方向（r47 未改同步，留待单独分支）**：不能简单把 `EnemyStateAction` 全改定序（它还要承担新加入同场玩家的状态补齐）；候选：给全量快照带「已应用到的最新增量序号」，接收端丢弃比它旧的增量/或在全量落地时把在途增量按序重放；或让 `EnemySync.Tick` 在「刚有未确认的远端 HP 动作」时延后一轮发全量；或全量走定序但保留其 LWW 语义。需要单开同步分支做。
+
+## 4. 最终版回归（`B8A82F62…`，23:36:49 启动、23:39:22 关闭，约 2.5 分钟，两端探针均未开）
+归档 `build/incoming/fullauto-0.4.6.36-20270102-2336-r47-final/`（A-host 1,066,932 B `F263A414…`；B-client 1,350,993 B `B8C3DE94…`）：
+- 安装日志 `ResolutionTrace r47 已启用（173 个挂点…）`；**0 条 probe 事件**；A/B 各 3 胜；`unilease` A **18/18**、B **24/24** 全 `unilease_terminal:completed`；choose_session 8/8 与 11/11；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。
+
+## 5. 未覆盖 / 限制（如实）
+- `_isCountered` 本轮运行时类型即 `CardBase`，未实际走到「派生类」分支（查找代码已不依赖具体类型）。
+- BattleScope 竞态**未修**（r47 未改同步代码）；以上为日志实证的因果链，修法待单独同步分支。
+- 反制/Running-at-cleanup 仍为探针注入的受控样本；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。

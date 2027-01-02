@@ -47,6 +47,23 @@ namespace Diceomancer.Coop.Plugin
             catch { return false; }
         }
 
+        /// <summary>r47：逐级遍历 BaseType 找实例字段（`GetField` 不返回基类 private 字段）；declType 返回声明类型。</summary>
+        private static FieldInfo FindInstanceFieldInHierarchy(Type t, string name, out Type declType)
+        {
+            declType = null;
+            try
+            {
+                const BindingFlags F = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+                for (Type cur = t; cur != null && cur != typeof(object); cur = cur.BaseType)
+                {
+                    var f = cur.GetField(name, F);
+                    if (f != null) { declType = cur; return f; }
+                }
+            }
+            catch { }
+            return null;
+        }
+
         /// <summary>r45：CommandResolveCard.Execute 前缀末尾（resolve 帧已建立）。</summary>
         private static void LifecycleProbeOnResolveStart(object resolveCmd)
         {
@@ -59,16 +76,29 @@ namespace Diceomancer.Coop.Plugin
                 if (card == null) { Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve: card=null"); return; }
                 // r46：只置标记，不调用任何游戏方法。`CommandResolveCard.Execute` 自己会检查 `IsCardCountered()`
                 // 并调用它自己的 async `CardBeenCountered()`（与 CardBase.CardBeenCountered 同名不同类）。
-                var f = card.GetType().GetField("_isCountered", BindingFlags.NonPublic | BindingFlags.Instance);
+                // r47：`_isCountered` 是 `CardBase` 的 private 字段，而运行时对象是派生类；`GetField` 不返回基类
+                // private 字段 → 逐级遍历 BaseType 找声明类型（不依赖具体卡牌的运行时类型），并回读确认写入生效。
+                Type declType = null;
+                FieldInfo f = FindInstanceFieldInHierarchy(card.GetType(), "_isCountered", out declType);
                 if (f == null || f.FieldType != typeof(bool))
                 {
-                    Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve: CardBase._isCountered(bool) missing");
+                    Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve: _isCountered(bool) not found in type hierarchy of " + card.GetType().FullName);
                     return;
                 }
                 Emit("lifecycle_probe_counter_inject", -1, -1,
-                    "card=" + NameOf(card) + " resolve=" + ObjId(resolveCmd) +
-                    " note=r46 探针仅置 CardBase._isCountered=true（不调用游戏方法）；随后 Execute 自己检查 IsCardCountered() 并走一次真实反制分支");
+                    "card=" + NameOf(card) + " runtimeType=" + card.GetType().Name + " declType=" + (declType != null ? declType.Name : "?") +
+                    " resolve=" + ObjId(resolveCmd) +
+                    " note=r47 探针仅置 CardBase._isCountered=true（不调用游戏方法；逐级 BaseType 定位并回读确认）；随后 Execute 自己检查 IsCardCountered() 并走一次真实反制分支");
                 f.SetValue(card, true);
+                bool verify = false;
+                try { verify = f.GetValue(card) is bool && (bool)f.GetValue(card); } catch { }
+                if (!verify)
+                {
+                    Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve: _isCountered SetValue 回读不是 true（declType=" + (declType != null ? declType.Name : "?") + "）");
+                    return;
+                }
+                Emit("lifecycle_probe_counter_verify", -1, -1,
+                    "card=" + NameOf(card) + " declType=" + (declType != null ? declType.Name : "?") + " _isCountered=true (readback ok)");
             }
             catch (Exception ex) { Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve " + ex.GetType().Name + ":" + ex.Message); }
         }

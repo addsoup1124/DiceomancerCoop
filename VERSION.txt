@@ -1,14 +1,22 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 46 + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 47 + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   8457a042de741691092b96545511336fcd1c9072dc94569a9224f7e561cd7c79
+DiceomancerCoop.dll   b8a82f624a0480e0ae37ec6c4db5fc63d66f7f95db406ef88a987e80166b1228
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 141/141 tests pass.
+- Round 47 diagnostic build (B8A82F62, 940,544 B, 173 hooks, not packaged in the full zip):
+  _isCountered lookup hardened: FindInstanceFieldInHierarchy walks BaseType (DeclaredOnly) and records declType,
+  then read-back verifies true (lifecycle_probe_counter_verify). Counter probe still only sets the flag, no game
+  method call. Findings corrected: BattleScope.InBattleSeats() has NO NodeIndex fallback (only SameBattleAs does).
+  BattleScope race proven from r45 logs: A full snapshot at 23:00:50.306 (0,6,4) was applied by B at 23:00:50.321,
+  same ms B sent its own delta 1:3; A applied that delta at 23:00:50.338 -> A 7/60 vs B 10/60 mismatch. CmdBusy
+  is necessarily false when a full snapshot is sent; CommandSync.ApplyingRemote never covers HP deltas (kind 40/42).
+  Final regression: probes off -> 0 probe events; A 18/18, B 24/24 unilease terminal:completed; 0 mismatch/0 fork.
 - Round 46 diagnostic build (8457A042, 939,520 B, 173 hooks, not packaged in the full zip):
   Counter probe tightened: verified CardBase.CardBeenCountered (void, sets _isCountered) and CommandResolveCard.
   CardBeenCountered (private async) are distinct same-named methods, so r45 did not double-run one method; still, r46

@@ -6,11 +6,12 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **939,520 B / SHA256 `8457A042DE741691092B96545511336FCD1C9072DC94569A9224F7E561CD7C79`**（第 46 轮**诊断构建 + 探针收紧**，2027-01-02 23:19:13–23:21:39 最终回归过、已关闭归档；见 §35；含默认关闭的 `ResolutionTrace` 只读诊断 r46 + 默认关闭的 `DICE_COOP_UNITASK_PROBE=1` 与 `DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve[仅置标记]|gameover_at_finish`；**141 tests passed**）
-  - r46 按 GPT 对 r45 的复审（**不改 UniTask 模型、不新增挂点 173 个不变、不改同步行为**）：**① 反制探针收紧**——核实 `CardBase.CardBeenCountered()`（void，只设 `_isCountered`）与 `CommandResolveCard.CardBeenCountered()`（private async，反制动画/换位）是**同名不同类**，r45 并未重复执行同一方法；但 r46 仍改为**只反射置 `CardBase._isCountered=true`**、不调用任何游戏方法，由原始 `Execute` 自己走一次真实反制分支（避开 `CardCantBeCountered` 的 `AlterFeedBack` 副作用）；**② 修正过期注释**——`ResolutionTrace.LifecycleProbe.cs` 与 `ResolutionTrace.cs` 两处调用点注释原先仍写 `new CommandGameOver()`，已改为实际的 `PlayerCommandHandler.GameOverAndCleanAllCommand()`；**③ BattleScope 旧账独立分析**（未修）：心跳 `InBattle=AnyEnemy` 瞬时抖动 → 座签 `(0,1)→(0)→(0,1)` → 每次 `_lastSent=""` 触发**非定序 Control** 全量重发，与定序 HP 增量交错 → 采样不一致。
-  - r46 实测（`8457A042…`）：counter 轮（23:11:03–23:12:43，A 开探针/B 不开，各 2 胜）`lifecycle_probe_counter_inject`（仅置标记）→ `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered` → `cmd_terminal completed`；A `unilease` 13/13、B 12/12；0 不一致。gameover 轮（23:13:03–23:14:40，各 2 胜）`finish_keep_running=1`、`cleanup_confirmed keepRunning=1`、`finish_complete id=1` 行为不变；A 状态不一致 1（@#3，本地 3/40 vs 对方「敌=分场」）/ 分叉 0。
-  - r46 最终回归（`8457A042…`，23:19:13–23:21:39，约 2.4 分钟，两端探针均未开）：安装日志 `ResolutionTrace r46`、173 挂点；**0 条 probe 事件**；A/B 各 2 胜；`unilease` A **37/37**、B **25/25** 全 `unilease_terminal:completed`；choose_session 6/6 与 6/6；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。归档 `...-20270102-2319-r46-final/`（A 1,124,904 B `80F6550A…`；B 1,229,875 B `359A7542…`）。
-  - r46 未覆盖：反制/Running-at-cleanup 仍为探针注入的受控样本；BattleScope 旧账未修（仅分析，r46 gameover 轮仍复现 1 次）；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
+- 当前最新源码构建：`DiceomancerCoop.dll` **940,544 B / SHA256 `B8A82F624A0480E0AE37EC6C4DB5FC63D66F7F95DB406EF88A987E80166B1228`**（第 47 轮**诊断构建 + 探针加固**，2027-01-02 23:36:49–23:39:22 最终回归过、已关闭归档；见 §36；含默认关闭的 `ResolutionTrace` 只读诊断 r47 + 默认关闭的 `DICE_COOP_UNITASK_PROBE=1` 与 `DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve[仅置标记+回读校验]|gameover_at_finish`；**141 tests passed**）
+  - r47 按 GPT 对 r46 的复审（**不改 UniTask 模型、不新增挂点 173 个不变、不改同步行为**）：**① `_isCountered` 反射定位加固**——新增 `FindInstanceFieldInHierarchy` 逐级 `BaseType`（`DeclaredOnly`）查找（`GetField` 不返回基类 private 字段），记录 `declType`，`SetValue(card,true)` 后 `GetValue` 回读确认并打 `lifecycle_probe_counter_verify`；**② 更正 `InBattleSeats()` 与 `SameBattleAs()` 混写**——`BattleScope.InBattleSeats()` 严格按 `InBattle==1 && BattleId==myId` 过滤、**没有** `NodeIndex` 兜底；`NodeIndex` 兜底只在 `SameBattleAs()`（报文接收路径）；**③ BattleScope 竞态日志实证**——r45 最终版 @#8：A 23:00:50.306 发全量 `0,6,4`；B 23:00:50.321 自己发 Δ3（0,3,4→0,6,4）**同一毫秒**应用 A 的全量；A 23:00:50.338 才收到 Δ3 变 7/60 → @#8 本地 7/60 vs 对方 10/60。`CmdBusy()` 发全量时必为 false（否则不发）；`CommandSync.ApplyingRemote` 只在命令/出牌/意图/镜像时置位，HP 增量（kind 40/42）不经过它。
+  - r47 实测（`B8A82F62…`）：counter 轮（23:32:18–23:34:40，A 开探针/B 不开，各 3 胜；归档 `...-20270102-2332-r47-counter/`，A 1,117,270 B `9AE57EDE…`、B 1,092,774 B `DD392ECE…`）：`lifecycle_probe_counter_inject card=Javelin runtimeType=CardBase declType=CardBase` → `lifecycle_probe_counter_verify _isCountered=true (readback ok)` → `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered` → `cmd_terminal completed`；A `unilease` 26/26、B 17/17；0 不一致。
+  - r47 最终回归（`B8A82F62…`，23:36:49–23:39:22，约 2.5 分钟，两端探针均未开）：安装日志 `ResolutionTrace r47`、173 挂点；**0 条 probe 事件**；A/B 各 3 胜；`unilease` A **18/18**、B **24/24** 全 `unilease_terminal:completed`；choose_session 8/8 与 11/11；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。归档 `...-20270102-2336-r47-final/`（A 1,066,932 B `F263A414…`；B 1,350,993 B `B8C3DE94…`）。
+  - r47 未覆盖：`_isCountered` 本轮运行时类型即 `CardBase`（未实际走派生类分支，但查找已不依赖具体类型）；BattleScope 竞态**未修**（仅日志实证 + 修法方向）；反制/Running-at-cleanup 仍为探针注入；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
+  - 上一个诊断构建（r46）：`8457A042…`，939,520 B，2027-01-02 23:11–23:21；反制探针改为仅置 `_isCountered`、注释修正、BattleScope 分析；141 tests passed。见 §35 与 findings 第十四次诊断。
   - 上一个诊断构建（r45）：`F1D64191…`，939,520 B，2027-01-02 22:59–23:02；生命周期 P1 定向取样（反制 + Running-at-cleanup）、更正 r44 盘点口径；141 tests passed。见 §34 与 findings 第十三次诊断。
   - 上一个诊断构建（r44）：`CFCD0F06…`，936,960 B，2027-01-02 22:28–22:31；延迟回收边界单测 + 探针 D、P1 样本盘点；141 tests passed。见 §33 与 findings 第十二次诊断。
   - 上一个诊断构建（r43）：`96C0878E…`，933,888 B，2027-01-02 22:03–22:06；欠账模型严格 == / 存活数变化清账 / 超额 fail-closed、UniTask 自测入口（并发两 Lease + SetException）；127 tests passed。见 §32 与 findings 第十一次诊断。
@@ -455,7 +456,7 @@ dotnet run --project D:\deepseek-harness\default-workspace\diceomancer-coop\buil
 - **商店原生购买** TryResolveStoreChoice：卡走 CardBase.TryToBuyCard、遗物走 RelicHolder.TryToBuyRelic（含 AddCardToPlayerCards/SetCollider(false)/TryAddRelicToPlayer）；价格读 GetStableIntNumber（GetCollapsedNumber 读回 int 全是 -1）；StoreInitialize 未完成（_storeItemCounter==0）或价格未就绪先等，不立即离开；诊断日志 商店：没有要买的东西，离开（余钱 X，诊断 relicSlots=3[… ] cardSlots=6[…] ，TryToBuy=True）。
 - **倒地篝火全灰** RestHooks：ApplyDownedState 按 SelfDown || _downedView；加 CanvasGroup alpha 0.35/interactable false；Tick 每帧落实；给 RestOptionHeal/RestOptionChargeDice.OnPointerClick 加前缀，倒地时直接 false。用户截图确认灰显生效。
 - **难度包只发同节点** EnemySync：房主本节点 people<=1 时不发难度包；客机在另一场战斗直接拒收；ScaleClientPump 丢弃过期节点包。修了 19:40 客机连续 4 次应用主机难度包的串场。
-- **能量转换命令** SyncPolicy 中 CommandConvertCardToMana 改 alse（私有状态，不跨机同步）；日志不再刷“没截到构造实参”。
+- **能量转换命令** SyncPolicy 中 CommandConvertCardToMana 改 false（私有状态，不跨机同步）；日志不再刷“没截到构造实参”。
 - **复活恢复** AutoPilot：新增 _stoppedByDown；因倒地进 Done 的，!SelfDown && !IsGameOver() 时回到 Travel/WaitBattle，日志 已复活，恢复自动流程。这是为本轮发现“主机 20:14:40 被救 25/50、进领奖界面，但 AutoPilot 已 Done 不恢复、没人点奖励”而加的（F386 构建，ABFA 也含）。
 - **BattleAbort 等队列** BattleAbort.Tick：EnemySync.CmdBusy() 时不 Abort（避免打断 CommandBattleOver 的 async 链）；日志 独自倒下，但命令队列还忙（CommandBattleOver 正在收尾）→ 等它释放后再清理战斗。ABFA 20:58 日志已出现该行，但**还需验证队列是否最终释放**。
 - 删掉了 _testGoldGranted/TestTopUpGold。
@@ -472,24 +473,24 @@ dotnet run --project D:\deepseek-harness\default-workspace\diceomancer-coop\buil
 ### 9.4 至尊骰选血条的现状与待办（用户新要求）
 - AutoPilot.TryResolveNumberChoice（L944 起）当前逻辑：遍历敌人→healthSections→取每段 
 Number→IsVisible→**取第一个可见段**（即日志里的“用敌方 HP RNumber”；实际是遍历顺序，不是按价值），然后设 _highLightRNumber=(true,targetRn)、_mouseDownRNumber=targetRn、调 ChosenARNumber()。
-- 原生机制：RollNumberManager.ChosenARNumber()（L164）会校验 _highLight.rNumber==_mouseDownRNumber && IsVisible，再把该 RNumber 加入/移出 _pickedRNumbers；NumberSetterFinish() 完成任务；EnterChooseRNumberMod() 清空已选、llRNumbers 等。选择的具体数字由游戏 SetNumberInstruction/CommandConvertCardToMana 等完成；要改哪段血、改成什么数字是骰子效果决定（目前“简化方案”把所选 RNumber 当目标）。
+- 原生机制：RollNumberManager.ChosenARNumber()（L164）会校验 _highLight.rNumber==_mouseDownRNumber && IsVisible，再把该 RNumber 加入/移出 _pickedRNumbers；NumberSetterFinish() 完成任务；EnterChooseRNumberMod() 清空已选、allRNumbers 等。选择的具体数字由游戏 SetNumberInstruction/CommandConvertCardToMana 等完成；要改哪段血、改成什么数字是骰子效果决定（目前“简化方案”把所选 RNumber 当目标）。
 - **待做**：选择目标血段时做收益估计（不要只看“最右边可见段”）：例如排除只剩 1 血的段、优先改高血量段或能造成更多削减的段；需要看 RNumber 当前值（GetCollapsedNumber/GetStableIntNumber）、段上限（sectionOriHealthPoint）、总血/段数、以及改数效果是“设为固定值/减 X/翻倍”等（读 DiceAlterAddSub/DiceAlterMaxMin/SetNumberInstructionChangeToDiceNumber/EffectSpEffectSetTheOneDiceToDice 等实现）。用户原话：“每次只会修改有血量的最右边血条，不会考虑修改哪个血条合适。导致就算那个血条只有一滴血，它们也修改那个。”——**当前代码其实是“第一个可见段”，但效果同属“固定取一段”**，要改为按收益选择血段。
 - 注意 ChosenARNumber 是 toggle（已选则移出），所以每轮只需选一次正确 RNumber。
 
 ### 9.5 出牌目标/减战损（用户新问题）
-- 当前 SelfTest.PlanAndAct 对需要目标的牌只选 	argetEnemy（敌方最低血量）作为目标；没有估计“打哪只怪更优/减少战损/挡格/敌人意图”。PlayOneCard 旧逻辑也是 lowHp 目标。用户问“打那只怪有没有在决策层里，因为不只是自己打多少输出合适，还要做减少战损的估计，难道杀戮尖塔2的mod没有这个考虑吗？”
+- 当前 SelfTest.PlanAndAct 对需要目标的牌只选 TargetEnemy（敌方最低血量）作为目标；没有估计“打哪只怪更优/减少战损/挡格/敌人意图”。PlayOneCard 旧逻辑也是 lowHp 目标。用户问“打那只怪有没有在决策层里，因为不只是自己打多少输出合适，还要做减少战损的估计，难道杀戮尖塔2的mod没有这个考虑吗？”
 - **答案/口径**：SpireAdvisor 的 SpireNet 观测里包含战斗状态（敌人 HP/意图/格挡、我方 HP、能量等），由强化学习估值（P(Win)、V、战后 HP 预测）体现战损；UXGuard 另有“毒杀必死立即结束回合”等零损规则。我们目前的规则版**没有**战损/意图估值，只有伤害*10+目标分，需要补：敌人意图伤害（读取 EnemyIntention 攻击数值/类型）、格挡牌价值（Block/护盾）、斩杀/回合数估计、目标选择（例如优先能击杀/高威胁目标），以及“打哪只怪”的枚举（每目标一个动作）。
 - CardDamageEstimate 只读 GetCardDamageDamagePreviewPackage().MaxDamagePreviews[].MaxDamage，不含格挡牌（Block 得分为 0）；格挡/治疗/增益牌需另估值。
 
 ### 9.6 参考：SpireAdvisor / SpireNet（已下载到本地）
 - 用户让下载杀戮尖塔2 AI mod 学习设计思路；已从 GitHub 下载官方仓库（不是创意工坊包，创意工坊包只有 dll/vocab）：
-  - uild/incoming/spire-advisor-main.zip、uild/incoming/spire-advisor-src/spire-advisor-main/（README 27KB、mod/src C#、server/ Python、mod/HostSrc 观测编码器）；uild/incoming/spire-advisor-README.md。
+  - build/incoming/spire-advisor-main.zip、build/incoming/spire-advisor-src/spire-advisor-main/（README 27KB、mod/src C#、server/ Python、mod/HostSrc 观测编码器）；build/incoming/spire-advisor-README.md。
   - **创意工坊条目**：SpireAdvisor — AI 决策顾问 & 自动打牌 (AI Advisor & Auto-Play)，作者 Dianava，ID 3845124339，App 2868840，用户已订阅，Steam 下载到 D:\SteamLibrary\steamapps\workshop\content\2868840\3845124339\（SpireAdvisor.dll 333,824 B、SpireAdvisor.json、vocab/catalog.json、vocab/vocab.json，约 2MB；**不含 server/ 推理脚本**）。
   - 官方 GitHub：YuuLuo/spire-advisor（mod 前端/推理服务/UXGuard），模型 YuuLuo/spirenet（PPO 实体 transformer 6 角色）。Star/README 说明：不是穷举，是学习型策略；C# 端 AutoPlay.Tick（mod/src/Game/AutoPlay.cs L157 起）每帧扫描决策→取 Top-1→延迟→防连点→Assist.Apply 走游戏 UI；Decisions/Rooms.cs 枚举合法动作（每张牌每个合法目标、药水、结束回合）；UXGuard（server/ux_guard.py）做零损启发式（毒杀必死自动结束回）；带 CardSelect 防卡死、5 次失败熔断、商店先开库存再买、防重复点击签名。
   - 设计借鉴：①先枚举全部合法动作再交给评分/模型；②决策（只读/编码/推理）与执行（延迟/防连点/熔断）分层；③确定性规则兜底 + 学习模型主策略；④公开状态、不改存档/RNG；⑤每个决策点输出 ranked actions + 概率/胜率/局面估值（我们规则版可对应：动作枚举 + 整回合收益 + 战损估值）。
 
 ### 9.7 至尊骰/骰子相关游戏实现线索（方便下一轮）
-- RollNumber.RollNumberManager（dump 在 uild/tmp/game-decomp/RollNumber.RollNumberManager.cs）：_pickedRNumbers、_highLightRNumber=(bool,RNumber)、_mouseDownRNumber、isInChoosingNumberMode；ChosenARNumber() L164 是 toggle；NumberSetterFinish() 完成任务；EnterChooseRNumberMod() L214 清列表。
+- RollNumber.RollNumberManager（dump 在 build/tmp/game-decomp/RollNumber.RollNumberManager.cs）：_pickedRNumbers、_highLightRNumber=(bool,RNumber)、_mouseDownRNumber、isInChoosingNumberMode；ChosenARNumber() L164 是 toggle；NumberSetterFinish() 完成任务；EnterChooseRNumberMod() L214 清列表。
 - 改数指令相关类：RollAbleNumber.DiceAlterAddSub / DiceAlterMaxMin / DiceMultiBonus / SetNumberInstructionChangeToDiceNumber；效果类 Effects.Special.CardEffect.EffectSpEffectSetTheOneDiceToDice / EffectSpEffectSetAllEnemyIntentionNumber / EffectSpEffectExchangeNumber；骰子相关遗物 RelicTheOneDice / MagneticDice。
 - 卡牌伤害/费用：CardBase.GetCostManaColorEArray() → ManaCost[]，ManaCost.GetColorEs() → ColorE[]；ColorE 枚举顺序 Red=0,Green=1,Blue=2,Purple=3,Void=4,Black=5；ManaManager.GetManaArray()、Mana.manaColor、Mana.GetIsOccupied()；CheckCanBePlayed(bool) 返回 CardPayment（CanBePaid、CardPaymentType：Mana/Wild/Free/Life、ExtraInt）。
 
@@ -501,14 +502,14 @@ Number→IsVisible→**取第一个可见段**（即日志里的“用敌方 HP 
 5. 出牌目标枚举 + 战损估值（格挡、敌人意图伤害、斩杀、目标威胁）；不同职业机制（如 Defender/Striker 等）纳入评分；让规划器对不同职业有不同权重/规则。
 6. 路线分区映射核对（章节枚举 1/2/3 vs 2/3/4/6）与实际 chapterMapName 值；确保三章权重正确。
 7. 补：商店真实购买后截图确认卡不再残留；删除 if (!bought) bought = tryBuy.Invoke(...) 回退以免重复购买/残留。
-8. 更新完整包 uild/dist/DiceomancerCoop-0.4.6.36-full.zip、VERSION、docs SHA（目前仍为旧 2E6F…/C0C7…）。
+8. 更新完整包 build/dist/DiceomancerCoop-0.4.6.36-full.zip、VERSION、docs SHA（目前仍为旧 2E6F…/C0C7…）。
 
 ### 9.9 本轮测试记录（证据归档）
-- 20:12–20:15：旧 F120…/ADF0…（职业错开+路线章节+骰子工具牌首版）→ uild/incoming/fullauto-0.4.6.36-20261216-2012-decision-r3/。
-- 20:11–20:22（旧 F120/ADF0 运行）：uild/incoming/fullauto-0.4.6.36-20261216-2011-revive-not-resumed/（包含复活后不恢复、CommandBattleOver 卡队列、客机独倒、难度包串场、状态分叉等证据）。
-- 20:31–20:34：F386 部署 uild/incoming/fullauto-0.4.6.36-20261216-2031-f386-run/（证实章节=1/伤害评分/工具牌/职业错开；主机 20:34:09 倒下客机独自继续到 20:34:35 全灭；A 侧 命令队列已经忙了 20 秒以上（0 条））。
-- 20:54–20:58：ABFA 部署 planner uild/incoming/fullauto-0.4.6.36-20261216-2054-planner/（规划出牌/规划转换能量实际运行；仍有 规划出牌执行未成功；20:58:01 A 倒下、20:58:04 B 倒下全灭；A 出现“独自倒下但命令队列还忙”）。
-- 当前实例状态：20:59 已关闭 A/B，A 配置恢复为 UseSteam=true / SteamMode=GameAppId。**下一轮测试前需要重新把 A 改回 LAN（R5 backup = uild/tmp/R5.cfg.A.before 是恢复后的 Steam 配置备份；R4/R3/R2 备份同理；LAN 配置可复制 B 的 cfg 到 A）。**
+- 20:12–20:15：旧 F120…/ADF0…（职业错开+路线章节+骰子工具牌首版）→ build/incoming/fullauto-0.4.6.36-20261216-2012-decision-r3/。
+- 20:11–20:22（旧 F120/ADF0 运行）：build/incoming/fullauto-0.4.6.36-20261216-2011-revive-not-resumed/（包含复活后不恢复、CommandBattleOver 卡队列、客机独倒、难度包串场、状态分叉等证据）。
+- 20:31–20:34：F386 部署 build/incoming/fullauto-0.4.6.36-20261216-2031-f386-run/（证实章节=1/伤害评分/工具牌/职业错开；主机 20:34:09 倒下客机独自继续到 20:34:35 全灭；A 侧 命令队列已经忙了 20 秒以上（0 条））。
+- 20:54–20:58：ABFA 部署 planner build/incoming/fullauto-0.4.6.36-20261216-2054-planner/（规划出牌/规划转换能量实际运行；仍有 规划出牌执行未成功；20:58:01 A 倒下、20:58:04 B 倒下全灭；A 出现“独自倒下但命令队列还忙”）。
+- 当前实例状态：20:59 已关闭 A/B，A 配置恢复为 UseSteam=true / SteamMode=GameAppId。**下一轮测试前需要重新把 A 改回 LAN（R5 backup = build/tmp/R5.cfg.A.before 是恢复后的 Steam 配置备份；R4/R3/R2 备份同理；LAN 配置可复制 B 的 cfg 到 A）。**
 - 待改文件：AutoPilot.cs（TickPlay、TryResolveNumberChoice、TryResolveStoreChoice 回退、TickCareerFill）、SelfTest.cs（PlanAndAct 目标/估值）、RestHooks.cs、EnemySync.cs、BattleAbort.cs、CareerPicker.cs、SyncPolicy.cs。
 
 
@@ -545,12 +546,12 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
    - 两个窗口原始大小 1298×765 不变：A 左上 (0,0)、B 右下 (622,315)。测试脚本在启动后 5 秒用 SetWindowPos 按 PID 路径定位（注意 Get-Process 同名会有两个条目，要用 MainWindowHandle != 0 且按 Path 区分 SteamLibrary / DICEOMANCER_B）。
 
 ### 10.3 本轮运行记录
-- 21:12–21:16 ADBE…：uild/incoming/fullauto-0.4.6.36-20261216-2112-adbe/
+- 21:12–21:16 ADBE…：build/incoming/fullauto-0.4.6.36-20261216-2112-adbe/
   - 规划器运行：A 规划目标 多次；选数：已按收益选出敌血段（HP=2/24 指令=Roll 因子=6 分值=42）——当时估值还有 bug（Roll 取 hp*10 把 2 血残段当最优），已在本轮修正成预期改后值。
   - 该局打到较久（A 21:13–21:16 一直在打，Boss 出现），说明规划出牌+目标+能量转换确实在推进战斗。
   - B 侧 规划出牌执行未成功 2 次，经查为鼠标悬停手牌区被 TryToUseCard 拒绝 → 已修。
-- 21:17–21:20 843B…：uild/incoming/fullauto-0.4.6.36-20261216-2116-843b/
-  - 规划出牌 / 规划转换能量 / 规划目标 / 工具牌（至尊骰）均运行；A ail=0 dice=1 fork=0、B ail=0 dice=3 fork=0；
+- 21:17–21:20 843B…：build/incoming/fullauto-0.4.6.36-20261216-2116-843b/
+  - 规划出牌 / 规划转换能量 / 规划目标 / 工具牌（至尊骰）均运行；A fail=0 dice=1 fork=0、B fail=0 dice=3 fork=0；
   - A 有 1 条 状态不一致 @#9 内容为 本地 敌=1:2/40 vs 对方 敌=分场（分场设计预期内，不是真分叉）。
   - 选数日志：A HP=18/22 → 预期 3；B HP=5/22 → 预期 3 收益=2（此时残段已不值改，收益仅 2）、HP=28/28 → 3 收益=25 等。
   - 结束时（21:20）A/B 均仍存活；之后脚本关闭 A/B，A 配置已恢复 UseSteam=true / SteamMode=GameAppId。
@@ -577,7 +578,7 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 1. **规划器 战损/格挡/职业权重**（SelfTest.PlanAndAct）：
    - PlanCard 新字段 Block/Heal/IsDefensive/IsPower/Value；
    - 读 CardBase.GetEffectsList()：EffectBlock.rNumbers[0] → Block；EffectHeal/EffectRecover → Heal；EffectApplyAbility/Prim/Util → IsPower；
-   - 敌人总威胁 	otalThreat = Σ EnemyThreat(+HP>0)；我方 GetSpecialStateNumber("Block")=myBlock；unblocked = totalThreat - myBlock；
+   - 敌人总威胁 TotalThreat = Σ EnemyThreat(+HP>0)；我方 GetSpecialStateNumber("Block")=myBlock；unblocked = totalThreat - myBlock；
    - defenseUrgency = totalThreat>0 ? min(2.5, unblocked/max(8,maxHp)*4.0) : 0.6；
    - 职业配色：CareerPicker.LastFilled（含红无蓝=offensive → 攻击×1.15；含蓝=defensive → 格挡×1.2）；
    - 每张牌 Value = (Damage*10 + 目标60/无目标50) * attackMult + Block*8*blockMult*max(1,defenseUrgency) + Heal*7*(残血×1.5 否则×0.8) + (IsPower?40:0)；
@@ -587,9 +588,9 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
    - 启动约 2 秒后打印 CareerManager.careerInformationForGameInitialize.allStartDeck 里全部 6 个职业：classKey、三色、起始牌组（含 CardName 本地化中文名）、关键词、效果枚举；同时打印关键词释义（TeammatePanel.LocalizeByKey("KeyWord", kw+"Description")，回退 Encyclopedia）。
    - 修复 TeammatePanel.LocalizeByKey：原先未 ResolveCareer() 时直接 null，现补调用。
    - 诊断日志：[Coop][职业资料] … / [Coop][职业资料-详情] … / [Coop][职业资料-关键词] …。**
-   - 诊断证据：uild/incoming/career-diag-20261216-2130/（基础版）；…2143 版带关键词；uild/incoming/game-zh-stringtable.txt 是直接解串的中间产物（乱码不可读，已无用）。
-3. **UnityPy 解包本地化**（uild/tmp/loc_tables.json，含 KeyWord 118 条 / Encyclopedia 172 条 / Helper 47 条，中文原文）：
-   - 安装 UnityPy 1.25.4；解包 Diceomancer_Data/StreamingAssets/aa/StandaloneWindows64/localization-string-tables-chinese(simplified)(zh-hans)_assets_all.bundle；脚本 uild/tmp/dump_loc.py、show_mech.py。
+   - 诊断证据：build/incoming/career-diag-20261216-2130/（基础版）；…2143 版带关键词；build/incoming/game-zh-stringtable.txt 是直接解串的中间产物（乱码不可读，已无用）。
+3. **UnityPy 解包本地化**（build/tmp/loc_tables.json，含 KeyWord 118 条 / Encyclopedia 172 条 / Helper 47 条，中文原文）：
+   - 安装 UnityPy 1.25.4；解包 Diceomancer_Data/StreamingAssets/aa/StandaloneWindows64/localization-string-tables-chinese(simplified)(zh-hans)_assets_all.bundle；脚本 build/tmp/dump_loc.py、show_mech.py。
 
 ### 11.3 六个职业的真实机制（来自游戏本地化原文）
 - classKey / 三色 / 起始牌组（中文名）：
@@ -648,9 +649,9 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 - **狂野（Wild）**：能量不足也可打出（合法动作）。DFS 与首步选择里新增 else if (pc.Wild) 分支：价值 = pc.Value − 自伤*4，条件 myHp > 自伤；自伤 = StandardCost × RuleManager.GetCurrentValueOfRule("Wild")（默认 2）。执行走同一条 TryToUseCard（游戏 CardPayment.WildPayment 自己会扣血）；日志 规划出牌：StoneAxe（…；狂野透支：能量不足，自伤 2 点）。
 - **负伤（Injure）**：读 CharacterPlayer.GetSpecialStateNumber("Injure")（SpecialStateEffectInjure，specialNumberName="Injure"）；**复仇（Vengeance）**：负伤≥阈值 → +80 价值。
 - 其它机制初版价值：Summon +120、Exert −25、Keep +8、Loaded +15、Construct +12（仅标记+粗估，未做精确建模，见 12.4）。
-- 既有：格挡 EffectBlock +威胁加权、治疗、能力牌；目标选择 击杀>威胁>残血；EnemyThreat 读攻击意图；	otalThreat/myBlock/defenseUrgency。
+- 既有：格挡 EffectBlock +威胁加权、治疗、能力牌；目标选择 击杀>威胁>残血；EnemyThreat 读攻击意图；TotalThreat/myBlock/defenseUrgency。
 
-### 12.3 实测证据（uild/incoming/fullauto-0.4.6.36-20261216-2157-e6be/）
+### 12.3 实测证据（build/incoming/fullauto-0.4.6.36-20261216-2157-e6be/）
 - A（野蛮人 Barbarian）：21:58:59–21:59:03 连续 3 次 规划出牌：StoneAxe（整回合总收益 415/246/139，已把能量转换纳入枚举；狂野透支：能量不足，自伤 2 点），对应 PayType=s:Wild。
   - HP：21:59:06 仍 50/50（红球 → 伤害先记负伤），21:59:22 变 45/50 → 三次透支的自伤在回合末按负伤结算生效（5 血≈3×2 扣半等机制）。
   - 全程 狂野透支 16 次、规划出牌执行未成功 **0 次**（上轮鼠标悬停修复有效）。
@@ -673,7 +674,7 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 ### 13.1 最新构建（已验证）
 - DiceomancerCoop.dll **821,760 B / SHA256 D77114C23D067CA9C78F98CEF0F1560BF1E67F600D0D30813A0EE55E1B33FA82**
 - 已部署 A/B 并跑 22:04–22:07 双开：**A 狂野透支=13、规划出牌执行未成功=0、状态分叉=0、状态不一致=0；B 同全部 0**（本轮无状态告警）。
-- 79 tests passed；日志归档 uild/incoming/fullauto-0.4.6.36-20261216-2204-d771/；A/B 已关闭、A 配置已恢复。
+- 79 tests passed；日志归档 build/incoming/fullauto-0.4.6.36-20261216-2204-d771/；A/B 已关闭、A 配置已恢复。
 
 ### 13.2 本轮改动（SelfTest.cs）
 - **装载 Loaded**：从关键词实例读 RNumber.GetStableIntNumber() → PlanCard.Ammo。
@@ -697,7 +698,7 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 2. 复活恢复 _stoppedByDown、CommandBattleOver 等队列仍未拿到样本。
 3. 建造相邻顺序、召唤物血量/行动伤害、Keep/Exert 的跨回合/一次性建模。
 4. 状态同步残余：本轮 0 告警，但历史失败模式仍在；建议给敌人快照/伤害事件加显式版本或 order key。
-5. 发布包 uild/dist 仍是旧插件，需重打并更新 VERSION / docs SHA。
+5. 发布包 build/dist 仍是旧插件，需重打并更新 VERSION / docs SHA。
 
 ## 14. 第 13 轮（22:10–23:26）：颜色机制查证 + 规划器纳入 + 实跑 + 新问题清单
 ### 14.1 本轮查证依据（工具/文件）
@@ -1573,10 +1574,40 @@ r44 只按事件名聚合，漏了 `reason=` 字段。按 `ev|reason` 重新聚�
 - 安装日志 `ResolutionTrace r46`、173 挂点、0 条 probe 事件；A/B 各 2 胜；`unilease` A 37/37、B 25/25 全 completed；choose_session 6/6 与 6/6；unscoped 0/0；状态不一致 0/0、分叉 0/0。归档 `...-20270102-2319-r46-final/`（A 1,124,904 B `80F6550A…`；B 1,229,875 B `359A7542…`）。
 
 ### 35.4 BattleScope 旧账独立分析（未修）
-- 链路：`PlayerStateSync.Capture` 的 `InBattle = EnemySync.AnyEnemy ? 1 : 0`、`BattleId = AnyEnemy ? SafeNodeIndex() : -1` 是瞬时快照 → 开战/收尾/换节点瞬间 B 侧 `AnyEnemy` 短暂为 false → A 的 `BattleScope.InBattleSeats()` 座签 `(0,1)→(0)→(0,1)` 抖动 → `EnemySync.Tick` 每次 `_lastSent=""` 触发**非定序 Control** 的 `EnemyStateAction` 全量重发 → 与定序的 HP 增量（`SendOrdered`）交错 → 采样时刻两端 HP 不同 → 「状态不一致」/`敌=分场`。
+- 链路：`PlayerStateSync.Capture` 的 `InBattle = EnemySync.AnyEnemy ? 1 : 0`、`BattleId = AnyEnemy ? SafeNodeIndex() : -1` 是瞬时快照 → 开战/收尾/换节点瞬间 B 侧 `AnyEnemy` 短暂为 false → A 的 `BattleScope.InBattleSeats()`（严格按 `InBattle==1 && BattleId==myId` 过滤，无 NodeIndex 兜底；`SameBattleAs()` 才有）座签 `(0,1)→(0)→(0,1)` 抖动 → `EnemySync.Tick` 每次 `_lastSent=""` 触发**非定序 Control** 的 `EnemyStateAction` 全量重发 → 与定序的 HP 增量（`SendOrdered`）交错 → 采样时刻两端 HP 不同 → 「状态不一致」/`敌=分场`。
 - r46 未修；可能方向：座签去抖/迟滞、全量重发也走定序、或「刚离开战斗」心跳宽限一拍。留待单独同步修复。
 
 ### 35.5 未覆盖 / 下一步
 - 反制/Running-at-cleanup 仍为探针注入的受控样本；BattleScope 旧账未修（r46 gameover 轮仍复现 1 次）。
 - `EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
 - 仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；zip 仍为 r31。
+
+## 36. 第 47 轮（2027-01-02 23:32–23:39）：`_isCountered` 反射定位加固（逐级 BaseType + 回读）、更正 InBattleSeats/SameBattleAs 混写、BattleScope 竞态日志实证（r47）
+
+> 诊断默认关闭；探针默认关闭。**未改 UniTask 模型、未新增挂点（173 个）、未改同步行为**。不启动 Ticket、不做正式 ResolutionGroup。
+
+### 36.1 `_isCountered` 反射定位加固（GPT 复审 §1）
+- r46 的 `card.GetType().GetField("_isCountered", NonPublic|Instance)` 不返回基类 private 字段。r47 新增 `FindInstanceFieldInHierarchy`：从 `card.GetType()` 逐级 `BaseType`（`DeclaredOnly`）查找，记录声明类型 `declType`；`SetValue(card,true)` 后 `GetValue` 回读确认 true，失败记 `lifecycle_probe_error` 并中止；成功多打一条 `lifecycle_probe_counter_verify`。
+- 实测（`B8A82F62…`，23:32:18–23:34:40，A 开探针/B 不开，各 3 胜；归档 `...-20270102-2332-r47-counter/`，A 1,117,270 B `9AE57EDE…`、B 1,092,774 B `DD392ECE…`）：`lifecycle_probe_counter_inject card=Javelin runtimeType=CardBase declType=CardBase` → `lifecycle_probe_counter_verify … _isCountered=true (readback ok)` → `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered` → `cmd_terminal completed`；A `unilease` 26/26、B 17/17；0 不一致。
+- 注：本轮运行时类型即 `CardBase`，未实际走派生类分支；查找已不依赖具体类型，`declType` 可核对。
+
+### 36.2 更正 `InBattleSeats()` 与 `SameBattleAs()`（GPT 复审 §3）
+- `BattleScope.InBattleSeats()` 严格按 `InBattle==1 && BattleId==myId` 过滤，**没有** `NodeIndex` 兜底；`NodeIndex` 兜底只在 `SameBattleAs()`（报文接收路径）。r46 findings 与 §35.4 的混写已在 r47 改正。
+
+### 36.3 BattleScope 竞态：全量快照覆盖在途增量（日志实证）
+r45 最终版 @#8（A 本地 7/60 vs 对方 10/60）时间线（A=房主、B=客机）：
+- A 23:00:50.306 `host_snapshot_send len=84`，`广播敌人状态：1:0,6,4/60`（A 当时 10/60）；
+- B 23:00:50.321 自己的 `CommandTriggeredRelic` 伤害：`hp_event_produced he=9 kind=deltaBatch deltas=1:3` → `hp_delta_batch_sent` → 本地 `段血 0,3,4 → 0,6,4（总 10/60）`；**同一毫秒**应用 A 的全量快照（`段血 0,3,4 → 0,6,4`）——B 刚写下的 `0,6,4` 被 A 的旧快照覆盖；
+- A 23:00:50.338 才收到 B 的 Δ3 并应用：`hp_event_received kind=deltaBatch from=1 … Applied`，A 变 7/60；
+- A 23:00:50.721 报 `状态不一致 @#8`：本地 7/60 vs 对方 10/60。
+- 两道闸门：`CmdBusy()` 发全量时必为 false（`EnemySync.Tick` 1251 行，否则不发；A 23:00:50.321 日志 `命令忙=0 在途=0`）；`CommandSync.ApplyingRemote` 只在命令/出牌/意图/镜像时置位（`CastSync`、`CommandMirror`、`CommandSync`、`IntentionSync`、`RequestCast`、`TurnGate`），**HP 增量（kind 40/42）不经过它**。
+- 全量走 `Sync.Send`（非定序 Control，`IsValueKind(23)=true` LWW），HP 增量走 `SubmitAction` 定序（kind 40/42）。r47 未改同步；修法方向：全量带「已应用到的最新增量序号」/全量落地时按序重放增量/延后一轮发全量；不要简单把 `EnemyStateAction` 全改定序（它还承担新加入同场玩家补齐）。
+
+### 36.4 最终回归（`B8A82F62…`，940,544 B，23:36:49–23:39:22，约 2.5 分钟，两端探针均未开）
+- 安装日志 `ResolutionTrace r47`、173 挂点、**0 条 probe 事件**；A/B 各 3 胜；`unilease` A **18/18**、B **24/24** 全 `unilease_terminal:completed`；choose_session 8/8 与 11/11；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。归档 `...-20270102-2336-r47-final/`（A 1,066,932 B `F263A414…`；B 1,350,993 B `B8C3DE94…`）。
+
+### 36.5 未覆盖 / 下一步
+- `_isCountered` 未走派生类分支；BattleScope 竞态未修（仅日志实证 + 修法方向，待单独同步分支）。
+- 反制/Running-at-cleanup 仍为探针注入；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
+- 仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；zip 仍为 r31。
+
