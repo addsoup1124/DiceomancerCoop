@@ -107,6 +107,12 @@ namespace Diceomancer.Coop.Tests
                 TestUniTaskDebtStrictEqualityOnly();
                 TestUniTaskDebtDroppedCompletionDelaysUntilFallback();
                 TestUniTaskDebtExternalCloseThenRemainingCompletes();
+                TestHp55ZeroCommitInFlightSetRejectReleasesDeath();
+                TestHp55HostLocalDeathChain();
+                TestHp55PendingTerminationPathsReevaluateDeath();
+                TestHp55DeathReleasedCompletedOncePerEpoch();
+                TestHp55WinConfirmRequiredRosterRevisionBarrier();
+                TestHp55StaleRejectDoesNotRollBackNewerAuthority();
             }
             catch (Exception ex)
             {
@@ -822,6 +828,226 @@ namespace Diceomancer.Coop.Tests
             m.Clear(typeof(FakeSmA));
             Check(m.DebtTypeCount == 0, "debt: no stale types after clear");
             Check(!m.NoteCompletion(typeof(FakeSmA), 2), "debt: fresh batch 1/2 does not close early");
+        }
+
+        // ---- HP revision Core 状态机（r55，sync/hp-revision 第一阶段）----------------------
+
+        private static HpRevisionEndpoint Hp55Endpoint(int epoch, int peer, int inc, int enemy, int[] sections, int rev)
+        {
+            var ep = new HpRevisionEndpoint { Epoch = epoch, LocalPeer = peer, LocalIncarnation = inc };
+            ep.InitEnemy(enemy, sections, rev);
+            return ep;
+        }
+
+        private static void TestHp55ZeroCommitInFlightSetRejectReleasesDeath()
+        {
+            // 第一批测试 1：全段归零 → B 的在途 Set 7 → TargetAlreadyDead → Pending 清空 → 死亡放行。
+            var host = new HpRevisionHost();
+            host.BeginEncounter(1);
+            host.SetEnemy(1, new[] { 10 });
+            host.RegisterPeer(2, 1);
+            var b = Hp55Endpoint(1, 2, 1, 1, new[] { 10 }, 0);
+
+            var bOp = new ClientHpOp { Epoch = 1, OpId = new HpOpId(2, 1, 1, 1), Kind = HpOpKind.Set, BaseRev = 0, Sections = new[] { 7 } };
+            b.AddPending(bOp);
+            Check(b.LocalViewOf(1)[0] == 7, "hp55 t1: B optimistic Set 7 (pending layer)");
+
+            var zero = host.HostLocalSet(1, new[] { 0 });
+            Check(zero != null && zero.Rev == 1 && zero.DeathCommitted, "hp55 t1: host commits all-zero rev1 DeathCommitted=1");
+            Check(host.IsDeathCommitted(1), "hp55 t1: host DeathCommitted terminal set");
+            b.ReceiveCommit(zero);
+            Check(b.AppliedRevOf(1) == 1 && b.AuthSectionsOf(1)[0] == 0, "hp55 t1: B applied rev1 auth [0]");
+            Check(b.IsAuthorityHpDead(1), "hp55 t1: B authorityHpDead=true");
+            Check(b.PendingCountOf(1) == 1, "hp55 t1: B Pending still 1 (Set7 in flight)");
+            Check(!b.IsDeathReleased(1) && !b.IsReleaseArmed(1), "hp55 t1: no death release while Pending remains");
+
+            var hr = host.HandleClientOp(bOp);
+            var rj = hr as HpReject;
+            Check(rj != null && rj.Reason == HpRejectReason.TargetAlreadyDead, "hp55 t1: in-flight Set 7 -> HpReject(TargetAlreadyDead)");
+            Check(rj != null && rj.CurrentRev == 1 && rj.AuthSections[0] == 0, "hp55 t1: reject carries CurrentRev=1 auth [0]");
+
+            b.ReceiveReject(rj);
+            Check(b.PendingCountOf(1) == 0, "hp55 t1: Pending cleared after reject");
+            Check(b.AppliedRevOf(1) == 1 && b.AuthSectionsOf(1)[0] == 0, "hp55 t1: authority stays [0] rev1");
+            Check(b.IsReleaseArmed(1), "hp55 t1: TryReleaseDeath armed after Pending cleared");
+            Check(!b.IsDeathReleased(1), "hp55 t1: deathReleased not set until CommandEnemyDeath prefix");
+            Check(b.TryEnterCommandEnemyDeath(1), "hp55 t1: second-layer prefix grants deathReleased once");
+            Check(b.IsDeathReleased(1), "hp55 t1: deathReleased=true");
+            Check(!b.TryEnterCommandEnemyDeath(1), "hp55 t1: second entry denied");
+
+            var ctx = new DeathChainContext { Epoch = 1, EnemyId = 1, EnemyPerishDone = true, DeathLogicDone = true, SyncSideEffectsDone = true };
+            Check(b.CompleteDeath(ctx), "hp55 t1: deathCompleted after full death chain");
+            Check(b.IsDeathCompleted(1), "hp55 t1: deathCompleted=true");
+        }
+
+        private static void TestHp55HostLocalDeathChain()
+        {
+            // 第一批测试 2：主机自身 TakeDamage → 正式 DeathCommitted → 本地死亡放行。
+            var host = new HpRevisionHost();
+            host.BeginEncounter(1);
+            host.SetEnemy(1, new[] { 10 });
+            host.RegisterPeer(0, 1);
+            var hv = Hp55Endpoint(1, 0, 1, 1, new[] { 10 }, 0);
+
+            // 原版 TakeDamage 已把本地 HP 打到 0（乐观），但还没走提交路径 → 门控不放行。
+            Check(!hv.TryEnterCommandEnemyDeath(1), "hp55 t2: host local zero before commit is gated (no release)");
+            Check(!hv.IsAuthorityHpDead(1), "hp55 t2: authorityHpDead false before commit");
+
+            var c = host.HostLocalSet(1, new[] { 0 });
+            Check(c != null && c.DeathCommitted, "hp55 t2: host local commit sets DeathCommitted");
+            hv.ReceiveCommit(c);
+            Check(hv.IsAuthorityHpDead(1) && hv.PendingCountOf(1) == 0, "hp55 t2: host local view authorityHpDead, pending 0");
+            Check(hv.IsReleaseArmed(1), "hp55 t2: TryReleaseDeath armed after official commit");
+            Check(hv.TryEnterCommandEnemyDeath(1), "hp55 t2: host local deathReleased granted");
+            Check(hv.IsDeathReleased(1), "hp55 t2: host local deathReleased=true");
+
+            // 终态后主机正数 Set / 内部写入都在写入入口阻止（不写 authHp、不 bump rev）。
+            int revAfter = host.NextRevOf(1);
+            Check(host.HostLocalSet(1, new[] { 7 }) == null, "hp55 t2: host positive Set blocked at entry after terminal");
+            foreach (var reason in new[] { "DifficultyScale", "RosterRescale", "DirectSetSection", "SuppressHpEvents" })
+                Check(host.HostInternalHpUpdate(1, new[] { 7 }, reason) == null, "hp55 t2: terminal blocks write source " + reason);
+            Check(host.AuthSectionsOf(1)[0] == 0 && host.NextRevOf(1) == revAfter, "hp55 t2: auth stays [0], rev not bumped");
+        }
+
+        private static void TestHp55PendingTerminationPathsReevaluateDeath()
+        {
+            // 第一批测试 3：Pending 通过 Commit、Reject、快照水位线清理后，都能正确重评估死亡。
+
+            // 3a) Commit 正常确认（自己的 Set 0 被主机提交 → 自回声 TerminatePending）
+            var host = new HpRevisionHost();
+            host.BeginEncounter(1); host.SetEnemy(1, new[] { 10 }); host.RegisterPeer(2, 1);
+            var a = Hp55Endpoint(1, 2, 1, 1, new[] { 10 }, 0);
+            var aOp = new ClientHpOp { Epoch = 1, OpId = new HpOpId(2, 1, 1, 1), Kind = HpOpKind.Set, BaseRev = 0, Sections = new[] { 0 } };
+            a.AddPending(aOp);
+            var aCommit = host.HandleClientOp(aOp) as HpCommit;
+            Check(aCommit != null && aCommit.DeathCommitted, "hp55 t3a: host commit for own Set 0 is DeathCommitted");
+            a.ReceiveCommit(aCommit);
+            Check(a.PendingCountOf(1) == 0 && a.IsReleaseArmed(1), "hp55 t3a: Commit confirmation -> TerminatePending -> TryReleaseDeath armed");
+
+            // 3b) HpReject 清理（同 t1 的最小复现）
+            var host2 = new HpRevisionHost();
+            host2.BeginEncounter(1); host2.SetEnemy(1, new[] { 10 }); host2.RegisterPeer(2, 1);
+            var b = Hp55Endpoint(1, 2, 1, 1, new[] { 10 }, 0);
+            var bOp = new ClientHpOp { Epoch = 1, OpId = new HpOpId(2, 1, 1, 2), Kind = HpOpKind.Set, BaseRev = 0, Sections = new[] { 7 } };
+            b.AddPending(bOp);
+            b.ReceiveCommit(host2.HostLocalSet(1, new[] { 0 }));
+            Check(!b.IsReleaseArmed(1), "hp55 t3b: pending blocks release before reject");
+            var bRej = host2.HandleClientOp(bOp) as HpReject;
+            b.ReceiveReject(bRej);
+            Check(b.PendingCountOf(1) == 0 && b.IsReleaseArmed(1), "hp55 t3b: HpReject -> TerminatePending -> TryReleaseDeath armed");
+
+            // 3c) 快照水位线清理
+            var c = Hp55Endpoint(1, 2, 1, 1, new[] { 10 }, 0);
+            var cOp = new ClientHpOp { Epoch = 1, OpId = new HpOpId(2, 1, 1, 3), Kind = HpOpKind.Set, BaseRev = 0, Sections = new[] { 7 } };
+            c.AddPending(cOp);
+            c.ReceiveCommit(new HpCommit { Epoch = 1, EnemyId = 1, Rev = 1, ResultSections = new[] { 0 }, DeathCommitted = true });
+            Check(c.PendingCountOf(1) == 1 && !c.IsReleaseArmed(1), "hp55 t3c: pending blocks release before snapshot");
+            c.ReceiveSnapshot(new HpSnapshot { Epoch = 1, EnemyId = 1, HpRev = 1, Sections = new[] { 0 }, Watermark = 3 });
+            Check(c.PendingCountOf(1) == 0 && c.IsReleaseArmed(1), "hp55 t3c: snapshot watermark -> TerminatePending -> TryReleaseDeath armed");
+
+            // 3d) 重复/旧 HpCommit 的自回声确认分支（§6.2 第 2 步）也必须 TryReleaseDeath
+            var d = Hp55Endpoint(1, 2, 1, 1, new[] { 10 }, 0);
+            var dOp = new ClientHpOp { Epoch = 1, OpId = new HpOpId(2, 1, 1, 4), Kind = HpOpKind.Set, BaseRev = 0, Sections = new[] { 7 } };
+            d.AddPending(dOp);
+            d.ReceiveCommit(new HpCommit { Epoch = 1, EnemyId = 1, Rev = 1, ResultSections = new[] { 0 }, DeathCommitted = true });
+            Check(d.PendingCountOf(1) == 1 && !d.IsReleaseArmed(1), "hp55 t3d: old duplicate branch precondition");
+            d.ReceiveCommit(new HpCommit { Epoch = 1, EnemyId = 1, Rev = 1, ResultSections = new[] { 0 }, DeathCommitted = true, OriginOpId = dOp.OpId });
+            Check(d.PendingCountOf(1) == 0 && d.IsReleaseArmed(1), "hp55 t3d: duplicate/old self-echo commit -> TerminatePending -> armed");
+            Check(d.TryEnterCommandEnemyDeath(1), "hp55 t3d: death release after duplicate self-echo");
+        }
+
+        private static void TestHp55DeathReleasedCompletedOncePerEpoch()
+        {
+            // 第一批测试 4：deathReleased、deathCompleted 在 epoch 内只发生一次。
+            var host = new HpRevisionHost();
+            host.BeginEncounter(1); host.SetEnemy(1, new[] { 5 }); host.RegisterPeer(2, 1);
+            var b = Hp55Endpoint(1, 2, 1, 1, new[] { 5 }, 0);
+            var op = new ClientHpOp { Epoch = 1, OpId = new HpOpId(2, 1, 1, 1), Kind = HpOpKind.Set, BaseRev = 0, Sections = new[] { 0 } };
+            b.AddPending(op);
+            b.ReceiveCommit(host.HandleClientOp(op) as HpCommit);
+            Check(b.TryEnterCommandEnemyDeath(1), "hp55 t4: first release succeeds");
+            Check(b.DeathReleasedCount == 1, "hp55 t4: DeathReleasedCount == 1");
+            Check(!b.TryEnterCommandEnemyDeath(1), "hp55 t4: second release denied");
+            Check(!b.TryReleaseDeath(1), "hp55 t4: TryReleaseDeath after release returns false");
+            b.TryReleaseDeath(1); b.TryReleaseDeath(1);
+            Check(!b.IsReleaseArmed(1) && b.DeathReleasedCount == 1, "hp55 t4: repeated TryReleaseDeath does not rearm");
+            Check(!b.CompleteDeath(new DeathChainContext { Epoch = 1, EnemyId = 1, EnemyPerishDone = true, DeathLogicDone = true }), "hp55 t4: CompleteDeath without all side effects denied");
+            Check(!b.CompleteDeath(new DeathChainContext { Epoch = 2, EnemyId = 1, EnemyPerishDone = true, DeathLogicDone = true, SyncSideEffectsDone = true }), "hp55 t4: CompleteDeath with wrong epoch denied");
+            var ctx = new DeathChainContext { Epoch = 1, EnemyId = 1, EnemyPerishDone = true, DeathLogicDone = true, SyncSideEffectsDone = true };
+            Check(b.CompleteDeath(ctx), "hp55 t4: first CompleteDeath succeeds");
+            Check(!b.CompleteDeath(ctx), "hp55 t4: second CompleteDeath denied");
+            Check(b.DeathCompletedCount == 1, "hp55 t4: DeathCompletedCount == 1");
+            b.ResetForEpoch(2);
+            Check(!b.IsDeathReleased(1) && !b.IsDeathCompleted(1) && b.DeathReleasedCount == 0 && b.DeathCompletedCount == 0, "hp55 t4: new epoch resets death state");
+        }
+
+        private static void TestHp55WinConfirmRequiredRosterRevisionBarrier()
+        {
+            // 第一批测试 5：WinConfirm 的 RequiredRosterRevision 屏障及胜利终态。
+            var b = Hp55Endpoint(1, 2, 1, 1, new[] { 0 }, 1);
+            b.ReceiveSnapshot(new HpSnapshot { Epoch = 1, EnemyId = 1, HpRev = 1, Sections = new[] { 0 }, Watermark = 0 });
+            Check(b.IsReleaseArmed(1) && b.TryEnterCommandEnemyDeath(1), "hp55 t5: setup death released");
+            b.ApplyRosterRevision(8);
+
+            b.ReceiveWinConfirm(new WinConfirm { Epoch = 1, RequiredRosterRevision = 9 });
+            Check(!b.CanReleaseWin(), "hp55 t5: appliedRosterRev 8 < required 9 -> blocked");
+            b.NoteRosterRevision(9);
+            Check(!b.CanReleaseWin(), "hp55 t5: known number 9 alone does not satisfy");
+            b.ApplyRosterRevision(9);
+            Check(!b.CanReleaseWin(), "hp55 t5: deathCompleted missing -> blocked");
+            var ctx = new DeathChainContext { Epoch = 1, EnemyId = 1, EnemyPerishDone = true, DeathLogicDone = true, SyncSideEffectsDone = true };
+            Check(b.CompleteDeath(ctx), "hp55 t5: complete death");
+            Check(b.CanReleaseWin(), "hp55 t5: all four conditions met -> win allowed");
+
+            var p = new ClientHpOp { Epoch = 1, OpId = new HpOpId(2, 1, 1, 42), Kind = HpOpKind.Set, BaseRev = 1, Sections = new[] { 1 } };
+            b.AddPending(p);
+            Check(!b.CanReleaseWin(), "hp55 t5: pending that could change outcome blocks win");
+            b.TerminatePending(p.OpId, null);
+            Check(b.CanReleaseWin(), "hp55 t5: after pending terminated win allowed again");
+
+            b.ReceiveWinConfirm(new WinConfirm { Epoch = 1, RequiredRosterRevision = 0 });
+            Check(!b.CanReleaseWin(), "hp55 t5: missing RequiredRosterRevision -> blocked");
+
+            // 胜利终态（主机侧）：进入终态后不再允许普通操作增加参与胜负判定的敌人。
+            var host = new HpRevisionHost();
+            host.BeginEncounter(1);
+            host.BumpRosterRevision();
+            var wc = host.IssueWinConfirm();
+            Check(wc != null && wc.Epoch == 1 && wc.RequiredRosterRevision == 1, "hp55 t5: host WinConfirm pins epoch + required rev");
+            Check(host.WinTerminal, "hp55 t5: host win terminal active");
+            Check(!host.TryAddRosterParticipant(99), "hp55 t5: terminal blocks adding roster participant");
+            Check(host.EnemyRosterRevision == 1, "hp55 t5: roster revision unchanged after blocked add");
+            host.InvalidateWinConfirm();
+            Check(host.TryAddRosterParticipant(99), "hp55 t5: invalidate old confirm then change allowed");
+            var wc2 = host.IssueWinConfirm();
+            Check(wc2.RequiredRosterRevision == 2, "hp55 t5: reissued WinConfirm carries new RequiredRosterRevision");
+        }
+
+        private static void TestHp55StaleRejectDoesNotRollBackNewerAuthority()
+        {
+            // 第一批测试 6：较新 Commit 与较旧 Reject 交错时，权威 HP 不回退。
+            var b = Hp55Endpoint(1, 2, 1, 1, new[] { 0, 7 }, 7);
+            var oldOp = new ClientHpOp { Epoch = 1, OpId = new HpOpId(2, 1, 1, 2), Kind = HpOpKind.Set, BaseRev = 6, Sections = new[] { 0, 6 } };
+            b.AddPending(oldOp);
+            var tail = new ClientHpOp { Epoch = 1, OpId = new HpOpId(2, 1, 1, 3), Kind = HpOpKind.Set, BaseRev = 7, Sections = new[] { 0, 9 } };
+            b.AddPending(tail);
+            b.ReceiveReject(new HpReject { Epoch = 1, EnemyId = 1, OpId = oldOp.OpId, CurrentRev = 6, AuthSections = new[] { 0, 6 }, Reason = HpRejectReason.RebaseUnsafe });
+            Check(b.AppliedRevOf(1) == 7, "hp55 t6: stale reject does not roll back appliedRev (7)");
+            Check(b.AuthSectionsOf(1)[0] == 0 && b.AuthSectionsOf(1)[1] == 7, "hp55 t6: stale reject does not overwrite authHp [0,7]");
+            Check(b.PendingCountOf(1) == 1, "hp55 t6: only the rejected OpId's Pending removed");
+            Check(b.LocalViewOf(1)[1] == 9, "hp55 t6: remaining Pending replayed ([0,9])");
+
+            // == appliedRev：只核对；不一致 → SnapshotRequested，不静默覆盖。
+            b.ReceiveReject(new HpReject { Epoch = 1, EnemyId = 1, OpId = new HpOpId(2, 1, 1, 99), CurrentRev = 7, AuthSections = new[] { 0, 5 }, Reason = HpRejectReason.RebaseUnsafe });
+            Check(b.SnapshotRequested && b.AuthSectionsOf(1)[1] == 7, "hp55 t6: equal-rev mismatch -> snapshot request, no overwrite");
+            b.SnapshotRequested = false;
+            b.ReceiveReject(new HpReject { Epoch = 1, EnemyId = 1, OpId = new HpOpId(2, 1, 1, 98), CurrentRev = 7, AuthSections = new[] { 0, 7 }, Reason = HpRejectReason.RebaseUnsafe });
+            Check(!b.SnapshotRequested, "hp55 t6: equal-rev consistent -> no snapshot request");
+
+            // > appliedRev：才允许用 AuthSections 更新并推进 appliedRev。
+            var c = Hp55Endpoint(1, 2, 1, 1, new[] { 0, 7 }, 7);
+            c.ReceiveReject(new HpReject { Epoch = 1, EnemyId = 1, OpId = new HpOpId(2, 1, 1, 5), CurrentRev = 8, AuthSections = new[] { 0, 9 }, Reason = HpRejectReason.RebaseUnsafe });
+            Check(c.AppliedRevOf(1) == 8 && c.AuthSectionsOf(1)[1] == 9, "hp55 t6: newer reject (8 > 7) updates authority and appliedRev");
         }
     }
 }
