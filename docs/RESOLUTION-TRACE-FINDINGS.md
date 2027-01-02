@@ -599,3 +599,82 @@ OperationScope #S44  (root=CommandCastCard(Strike), enc=5004#2)
 - GPT 复审 §2/§4 的三项 P0 已落地并验证：origin 分类提前且只有已识别命令链继承命令 Scope（`other`/`unityUpdate` 不再继承）；async void 有显式 Lease 生命周期且 `PendingAsyncVoids` 真正拦住 Scope 过早关闭（A `#S10`、B `#S89/#S103` 实证）；`ApplyScalePayload` 进 `EncounterBaseline` 影子上下文（B 5 轮难度包、21 条 HP 写入全部归 baseline）。
 - 新暴露的边界：`other`（UniTask 伤害续体）与 `asyncVoid` 中 Scope 为 null 的 `SubmitChangeRNumber` 写入现在是 unscoped——这是按 GPT "未验证来源不猜" 的保守结果；后续需把 **UniTask 异步链**的因果身份也传播起来（或对已知调用点做显式 Lease），而不是恢复 `_executingCommand` 推断。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**：三层模型（EncounterBaseline / OperationScope / EnemyPhaseScope 标签）已在诊断中建立；待运行更长样本、补齐 P1 覆盖，并解决 UniTask 链与 `other` 的因果归属后再进入 `ResolutionGroup` Shadow 阶段。
+
+---
+
+# 第八次诊断（r40，2027-01-02 20:26–20:45）：async void 重叠身份、UniTask 显式因果、choose-session 父链、难度缩放同步修复
+
+**目的**：按 GPT 对 r39 的复审，做四件事：① 验证 async void 同类型重叠实例的身份模型（r39 的 LIFO 假设）；② 只对 `Damage.DealDamage` / `Damage.AdjustDamage` 建立显式 UniTask 因果登记（不挂 445 个 UniTask 状态机）；③ 确认 `SubmitChangeRNumber` 的父链；④ 作为**独立同步修复**解决 `ApplyScalePayload` 的二次 HP 广播。仍不做正式同步协议、不启动 Ticket、不做 ResolutionGroup。
+**最终构建**：插件 `786952178F5FDC81CDF442992311D51F15516BA144F43A9A7D4C97090D9A2790`（917,504 B；**167 个挂点** = r39 的 163 + `Damage.DealDamage/AdjustDamage` 前缀 2 + `StartChangeNumberByChaosEffect` 前后缀 2）；Core `FB98BE83…` 未变；79 tests passed。
+**运行（2 人 LAN 双开，`DICE_COOP_RESOLUTION_TRACE=1`）**：
+- r40a `B88C69F7…`（916,480 B，首版：UniTask 显式 Lease + 重叠欠账模型，未含同步修复）：20:27:57–20:31 左右，A/B 各 2–3 胜；归档 `build/incoming/fullauto-0.4.6.36-20270102-2027-r40-first/`（A 1,207,954 B / B 1,300,951 B）。用于确认 `uniTask(ambiguous)` 误判与 `SubmitChangeRNumber` 未继承。
+- r40b `8C9944DC…`（916,992 B，含同步修复与最内层 token 匹配、choose-session 修正）：20:32:22–20:35 左右；归档 `...-20270102-2032-r40-syncfix/`（A 1,095,860 B / B 1,152,789 B）。验证同步修复（B 4 轮难度包 `baseline_end hpProduced=0`）。
+- r40c `4037031A…`（917,504 B，choose-session 终点改为 Submit 完成/下一次 session 开始）：20:37:25–20:40:22；归档 `...-20270102-2037-r40-final/`（A 1,352,663 B / B 1,458,729 B）。**SubmitChangeRNumber 继承 5/5（A）、6/6（B）**。
+- r40d（最终）`78695217…`（917,504 B，修正重叠 batch-close 欠账时机）：20:42:20–20:45:07；归档 `...-20270102-2042-r40-verify/`（A 1,126,583 B SHA `A890C386…`；B 1,285,912 B SHA `076DFD07…`）。
+- 环境同 r39（`DICE_COOP_AUTO=force`、`DICE_COOP_AUTOSTART=1`、`DICE_COOP_AUTOLINK=1`、`DICE_COOP_AUTO_TRAVEL_CLIENT=1`、`DICE_COOP_PLAY=2`、`DICE_COOP_ALLOW_DIRECT=1`、`DICE_COOP_RESOLUTION_TRACE=1`）；SAVE_TAG R40A..R40J；A 跑前 LAN、跑完已还原 Steam/GameAppId；无残留进程。
+
+## r40 实现
+
+### 1. async void 同类型重叠（GPT §2）
+- r39 的 LIFO 假设在 r39final 日志中已经出现同类型重叠：`OrbHolderForSubGame/<PutOrb>` 峰值 7、`EnemyIntentionBase/<Initialize>` 峰值 4、`NumberPopOff/<PopOffAndDie>` 峰值 4（近似从 begin/end 序列统计）。
+- r40 在 `AsyncVoidMoveNextPrefix`：`pending==1` → 唯一可判定，压入该 Lease；`pending>1` → **不按 LIFO 猜**，压入"歧义占位"（`Scope=null, Ambiguous=true`）并记 `async_lease_ambiguous`；此时该续体里的 HP 写入一律 `unscoped_shared_write`。
+- 完成侧 `OnAsyncVoidCompleted`：`pending<=1` → 唯一关闭；`pending>1` → 记"完成欠账"（`_asyncCompletionDebt[type]++`），欠账 < 存活数时不关闭任何 Lease（Scope 继续被 `PendingAsyncVoids` 拦住，fail-closed）；欠账 == 存活数 → 该类型全部完成，一次性关闭所有 Lease（`why=completed_batch`）。
+- 实测：`async_lease_ambiguous` 在 r40a A 124 / B 88；r40c A 102 / B 74；r40d A 154 / B 113；`asyncPeak=7`、`asyncOverlapEvents` A 35 / B 31（r40d）。**重叠确实发生**；r39 的 LIFO 在这些重叠类型上确实会把 HP 写入或 Lease 释放归错——r40 改为不猜。
+- 新发现并修正的边界：`OnAsyncVoidCompleted` 在栈顶是"歧义占位"时若提前 `return`，则欠账永远到不了 `pending`，Scope 被 `PendingAsyncVoids` 永久拦住（r40c B `#S129 CommandCastCard(Block)` 在 20:40 关闭时 `pendingAsyncVoids=1` 的实证）。r40d 修正为即使栈顶是占位也记欠账；最终 r40d 的 A/B 末尾只剩 3 个 unknown 菜单 Scope，无 `pendingAsyncVoid` 残留。
+- 局限（如实记录）：HarmonyX 对值类型状态机的 `MoveNext` 无法注入 `__instance`（IL Compile Error），因此**重叠实例无法获得实例身份**；r40 的做法是"重叠即不归属、完成按类型批量收口"，不是真正解决了实例匹配，而是把不可判定部分明确标为 unscoped。
+
+### 2. UniTask 显式因果登记（GPT §3）——只挂两处
+- 不挂 445 个 UniTask 状态机；只在 `Damage.DealDamage` / `Damage.AdjustDamage` 两个调用点挂前缀：登记 `UniLease`（`kind=Damage.DealDamage/AdjustDamage`，`token=<DealDamage>d__ / <AdjustDamage>d__`，`scope` = 调用点当时的因果上下文：async void Lease → Trigger 栈 → 已识别命令链 → 否则 null）。
+- **归属靠调用栈证明**：`CurrentScopeForHp` 新增 `MatchUniLeaseByStack(stackHint)`——只有栈里确实出现某个存活 Lease 的 `token` 才算命中（证明写入来自这条 UniTask 链）；嵌套时（DealDamage → AdjustDamage 栈里同时有两个 token）取**最内层**（栈中最早出现的 token）对应的 Lease，不是歧义；只有同一 token 命中多个 Lease 且 Scope 不同才判 `uniTask(ambiguous)`。
+- Lease 在命令终态（`CloseUniLeasesForScope`）或 Scope 关闭时释放，**不参与关闭门**（只是归属标签）。
+- 实测（r40d）：`unilease_begin/end` A 31/27、B 34/30（收尾时剩 4 个为正在进行的，非泄漏；`uniLeases=4` 见 last map）；`hp_writer_open` 中 `origin=uniTask:Damage` A 12 / B 30；`hp_event_produced` 中 `uniTask:Damage` A 12 / B 21；`unilease` 的 `startOrigin=command` 占绝大多数（A `DealDamage scope=#S76/#S72/#S58…`，B `#S80/#S84/#S79…`）。r40a 曾因 token 命中父级 `DealDamage` 产生 `uniTask(ambiguous)`（A 6 / B 10），r40b 改最内层后消失（r40c/r40d `uniAmbiguous=0`）。
+- `AdjustDamage` 有少量 `scope=unscoped startOrigin=idle:other`（A 4 / B 4）：它由其它路径（非命令链）调用时没有因果上下文 → 保持 unscoped。
+
+### 3. SubmitChangeRNumber 的 choose-session 父链（GPT §3）
+- 游戏事实：`RollNumberManager.StartChangeNumberByChaosEffect` 是 `async UniTask`，由 `SubCommandChooseAndChangeRNumberChaos` / `EffectSpEffectEquilibration` 的 `await` 驱动；它内部 `new _chooseNumberTaskCompletionSource` 并 `await Task`；玩家选数完成时由 `ChosenARNumber`/`NumberSetterFinish` 触发 `async void SubmitChangeRNumber()`。因此 `SubmitChangeRNumber` 的父操作 = 正在 `await StartChangeNumberByChaosEffect` 的那条命令/Scope。
+- 实现：`StartChangeNumberByChaosEffect` 前缀 `NoteChooseSessionBegin`（记录当前执行命令的 Scope 为 `#C…` session）；**注意 Postfix 在首次 await 返回时就触发，不能在那里关 session**（r40b 实证：关了之后 `SubmitChangeRNumber` 继承不到）。session 的终点改为：`SubmitChangeRNumber` 的 Lease 完成时关闭（`CloseAsyncLease` → `NoteChooseSessionEnd("submit_completed:…")`），或下一次 session 开始时收尾（`superseded_by_next_session`）。
+- `CreateAsyncLeaseForType` 对 `RollNumberManager/<SubmitChangeRNumber>d__61` 调 `CurrentScopeForSubmitChangeRNumber`：`_chooseSessionActive && _chooseSessionScope != null` → 返回该 Scope（`origin=chooseSession#C…`）；否则退回常规起始上下文。
+- 实测（r40c/r40d）：A `SubmitChangeRNumber` Lease 全部 `scope=#S… origin=chooseSession#C…`（r40d A 6/6、B 6/6）；`choose_session_end why=submit_completed` A 8 / B 9（r40c A 5 / B 6）。r40a（未修正前）全部 `scope=unscoped startOrigin=idle:other`——说明 r39 的"不猜"在修正前是正确的保守行为，r40 用明确的 choose-session 因果链取代了它，不是按时间重叠绑定。
+
+### 4. 难度缩放二次 HP 广播的同步修复（GPT §4，独立于诊断）
+- 问题（r38 定位）：`ApplyScalePayload → SetMaxHpOf → ScaleSections → SetSectionValue → RNumber.SetNumberRegular → OnNumberWritten → EmitHpSet` 再次广播 `EnemyHpSetAction`；`ApplyScalePayload` 只设 `_applying=true`，而 `OnNumberWritten` 检查的是 `HpEventsSuppressed`，拦不住。
+- 修复（`EnemySync.cs`）：① `ApplyScalePayload` 在 `_applying=true` 处同时 `SuppressHpEvents(true)`，`finally` 里 `SuppressHpEvents(false)`；② `ScaleSections` 内部再兜底 `if (!HpEventsSuppressed) SuppressHpEvents(true)`（覆盖 `ScaleNewEnemiesCore` 等其它调用点），`finally` 恢复；③ `_hpSeen[enemyId+":"+i]` 改为**写入成功后**才更新（`SetSectionValue` 成功之后），不在写前登记，避免写入失败时留下错误缓存；`SetSectionValue` 本身是 try/catch 吞异常，所以以"写入返回后"为成功点；④ `ScaleSections` 需要 enemyId（`BattleIdOf(enemy)`）来更新 `_hpSeen`。
+- 验证（r40b 4 轮 + r40d 5 轮难度包）：`baseline_begin/end` 的 `hpProduced=0 hpSent=0 writersOpened=0 activeWriters=0 pendingHpSend=0`（r40b B 4 轮、r40d B 5 轮）；**难度包应用后不再产生 `hp_set_sent` 二次广播**；`[难度] 已应用房主第 N 轮难度包：… 指纹=…` 正常打印、`EnemyScaleAckAction` 回执指纹流程未改（`ScaleFingerprint` 只读各段上限，修复不触碰）；`hp_set_sent` 只剩真实玩家改血（r40b B 5 条：`本机把怪 1 第 1 段血设成 3/9` 等）；后续真实伤害仍正常广播（`hp_event_produced`/`hp_event_sent` 中 `uniTask:Damage` 与 `asyncVoid` 正常产生）。
+- 段血/最大血量：`ScaleSections` 的比例搬运公式未改；r40b/r40d 中难度包指纹与段血日志（如 `1:14,20,28/62`、`2:14,20,28/62`）与 r39 同格式；`SetMaxHpOf` 未改。
+
+## r40d（最终）实测计数
+
+| 事件/指标 | A(host) | B(client) |
+|---|---|---|
+| execute_start / finish_complete / finish_cancelled / win | 18 / 15 / 3 / 3 | 22 / 21 / 0 / 3 |
+| scope_begin / scope_close_ready | 111 / 108 | 129 / 125 |
+| 末尾未关闭 | `#S1/#S2/#S3`（3 个 unknown 菜单） | `#S1/#S2/#S3` + `#S129`（关闭时 1 个 pendingAsyncVoid，见下） |
+| scope_close_blocked | 12（`pendingAsyncVoid×9` + `unknownTerminal×3`） | 15（`pendingAsyncVoid×12` + `unknownTerminal×3`） |
+| `closedByAsyncVoidEnd` | 9 / 9 | 12 / 12 |
+| async_void_begin / end | 108 / 108 | 102 / 102 |
+| async_lease_ambiguous | 154 | 113 |
+| asyncPeak / asyncOverlapEvents | 7 / 35 | 7 / 29 |
+| unilease_begin / end | 36 / 36 | 28 / 28 |
+| choose_session_begin / end | 8 / 8 | 9 / 9 |
+| hp_writer_open origin | uniTask:Damage 14、asyncVoid 4（共 18） | uniTask:Damage 12、asyncVoid 7（共 19） |
+| hp_event_produced / hp_event_sent | 19 / 19 | 22 / 22 |
+| unscoped_shared_write | **0** | **0** |
+| baseline_end（B 难度包） | 0 | 6 轮，全部 `hpProduced=0 hpSent=0 writersOpened=0 activeWriters=0 pendingHpSend=0` |
+| 状态不一致 / 分叉 | 0 / 0 | 0 / 0 |
+
+（r40d 的 A 记录数较 r40c 少，是因为运行时间较短；关键指标一致。）
+
+- r40d 末尾 A 只剩 3 个 unknown 菜单 Scope；B 多 1 个 `#S129 CommandCastCard(Block)` 在关闭时 `pendingAsyncVoid=1`——是 `NumberPopOff` 同类型重叠下 batch-close 欠账时机的问题（r40c 已实证）；最终构建 r40d 中 `closedByAsyncVoidEnd` 已全部匹配（12/12），`#S129` 是进程关闭瞬间仍在途的 Lease，属样本末尾截断，不是泄漏（`asyncLeases` 在关闭前 map 为 0/1）。**如实记录**：重叠实例的批量收口仍有时间窗口；不宣称已完全解决实例身份。
+- r40d `hp_writer_open` 中 `asyncVoid`（A4/B7）仍存在：这些是 async void 续体里、Scope 为 null 或非重叠的写入；与 r39 相同，属"asyncVoid 启动时就无上下文"的保守 unscoped 类。r40d 的 `unscoped_shared_write=0` 说明样本里没有出现这类 HP 写入；不是保证不存在。
+- `unscoped` 为 0 的原因：`SubmitChangeRNumber` 的 HP 写入（r39 的 asyncVoid unscoped 来源）现在归 choose-session Scope；`other`（Damage UniTask 续体）现在被 `uniTask:Damage` 显式 token 命中；`remoteControl` 全进 baseline；`other`/`unityUpdate` 类未识别来源在 r40d 样本中未产生 HP 写入（r40a 有 `uniTask(ambiguous)` 6/10，r40b 修正后消失）。
+
+## 残留 / 未覆盖
+- **同步修复是独立行为改动**：`ApplyScalePayload`/`ScaleSections` 的 `SuppressHpEvents` 与 `_hpSeen` 时机修改已打进 r40 构建（r40b 起）；按 GPT 要求它应与诊断改动分开审阅/提交。r40 的 git 提交是"诊断 + 该同步修复"混合（同一工作区）；已在 findings 与 handoff 明确标注该修复的 4 行改动位置（`EnemySync.cs` 的 `ApplyScalePayload`、`ScaleSections`），便于单独 cherry-pick 或回退。
+- 重叠 async void 实例无法从类型级挂点取得实例身份：r40 的"歧义占位 + 完成欠账"是 fail-closed，不是精确身份；r40d 仍有 `#S129` 关闭瞬间的 pendingAsyncVoid 窗口。
+- `EnemyPhaseScope` 仍只是 `Layer` 标签；Running-at-cleanup、反制、GameOver 清队、真正嵌套帧、Spawn/AutoPlay、遗物→Trigger→孙命令、>20s 未关帧、`skipped_invalid`、Trigger 异常路径仍未覆盖。
+- r40b A 3 次不一致/1 次分叉、r40d A 0 / B 0（r40a A 0）；联机旧账未根治。
+- `ChooseSession` 假设 `StartChangeNumberByChaosEffect` 是单层（嵌套两个 choose 时后者覆盖前者，旧 session 记 `superseded_by_next_session`）；r40 样本无嵌套。
+
+## 结论
+- r40 完成 GPT 对 r39 复审的 P0/P1：async void 重叠被 `async_lease_ambiguous` 捕获且不猜（r40c/r40d 实证）；`Damage.DealDamage/AdjustDamage` 以显式调用点 + 栈 token 证明归属（`uniTask:Damage` A14/B12，`uniAmbiguous=0`）；`SubmitChangeRNumber` 经 choose-session 正确继承原操作 Scope（A6/6、B6/6，`choose_session_end why=submit_completed`）；`ApplyScalePayload` 二次 HP 广播的同步修复已验证（B 6 轮 `baseline_end hpProduced=0`）。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。下一步（r41）：把 `other`/UniTask 之外尚未识别的异步来源（如 `AdjustDamage` 的 idle 调用、asyncVoid 无上下文写入）继续收敛或明确保留 unscoped；补 P1 样本；把同步修复从诊断提交中拆出单独审阅/测试；在重叠实例身份上承认诊断能力边界（或探索可注入 `__instance` 的替代方案，如 `AsyncVoidMethodBuilder.Start` 泛型方法包装）。

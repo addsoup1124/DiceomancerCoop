@@ -1673,6 +1673,9 @@ namespace Diceomancer.Coop.Plugin
             // 也不把所有远端 Control HP 写入都当 Baseline —— 只在这个明确入口标记（只读诊断，不改变写入/广播行为）。
             int traceBaseline = ResolutionTrace.NoteBaselineBegin("EnemyScale", "round=" + act.Round + " node=" + act.BattleNode + " mult=" + act.Mult);
             _applying = true;
+            // r40 同步修复：难度缩放写血段期间抑制 HP 事件，避免 OnNumberWritten 把缩放后的段值再广播成一次新的 EnemyHpSet。
+            // 之前这里只设 _applying，而 OnNumberWritten 检查的是 HpEventsSuppressed，拦不住 → 产生二次广播。
+            SuppressHpEvents(true);
             try
             {
                 foreach (var chunk in act.Payload.Split(SepEnemy))
@@ -1728,6 +1731,7 @@ namespace Diceomancer.Coop.Plugin
             }
             finally
             {
+                SuppressHpEvents(false);
                 _applying = false;
                 ResolutionTrace.NoteBaselineEnd(traceBaseline, "apply_done");
             }
@@ -3526,17 +3530,38 @@ namespace Diceomancer.Coop.Plugin
             if (sections == null || sections.Count == 0) return;
             if (before == null || oldMax <= 0) { FillSections(enemy, newMax); return; }
 
-            int acc = 0;
-            for (int i = 0; i < sections.Count; i++)
+            // r40 同步修复：缩放写段期间抑制 HP 事件（调用方 ApplyScalePayload 已 SuppressHpEvents(true)；
+            // 这里再兜底一次，覆盖 ScaleNewEnemiesCore 等其它调用点）。_hpSeen 只在写入成功后更新，
+            // 不提前登记（写入失败时不能留下"本机已是新值"的错误缓存）。
+            bool needSuppress = !HpEventsSuppressed;
+            if (needSuppress) SuppressHpEvents(true);
+            int enemyId = -1;
+            try { enemyId = BattleIdOf(enemy); } catch { }
+            try
             {
-                var sec = sections[i];
-                if (sec == null) continue;
-                long want = (long)before[Math.Min(i, before.Length - 1)] * newMax / oldMax;
-                int cap = i == sections.Count - 1 ? newMax - acc : Math.Max(0, SectionMax(sec));
-                if (want > cap) want = cap;
-                if (want < 0) want = 0;
-                if (SectionValue(sec) != (int)want) SetSectionValue(sec, (int)want);
-                acc += (int)want;
+                int acc = 0;
+                for (int i = 0; i < sections.Count; i++)
+                {
+                    var sec = sections[i];
+                    if (sec == null) continue;
+                    long want = (long)before[Math.Min(i, before.Length - 1)] * newMax / oldMax;
+                    int cap = i == sections.Count - 1 ? newMax - acc : Math.Max(0, SectionMax(sec));
+                    if (want > cap) want = cap;
+                    if (want < 0) want = 0;
+                    int wantInt = (int)want;
+                    if (SectionValue(sec) != wantInt)
+                    {
+                        SetSectionValue(sec, wantInt);
+                        // 写成功后再登记：OnNumberWritten 已因 Suppress 不广播；_hpSeen 记录本机已知值，
+                        // 后续真实玩家改血（值不同）仍会正常走 EmitHpSet 广播。
+                        if (enemyId >= 0) _hpSeen[enemyId + ":" + i] = wantInt;
+                    }
+                    acc += wantInt;
+                }
+            }
+            finally
+            {
+                if (needSuppress) SuppressHpEvents(false);
             }
             SyncSectionFlags(enemy, sections);
             RefreshHealthBar(enemy);

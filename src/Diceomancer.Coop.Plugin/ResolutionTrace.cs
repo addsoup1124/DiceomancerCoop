@@ -428,12 +428,71 @@ namespace Diceomancer.Coop.Plugin
                     catch { }
                 }
 
+                // r40：UniTask 显式因果登记 —— 只挂 Damage.DealDamage / Damage.AdjustDamage 两个调用点（不挂 445 个 UniTask 状态机）。
+                // 注意：这两个是 async 方法（带状态机属性），参数是 UniTask/Damage，不能用 Type.EmptyTypes 查；按名称+参数个数扫描。
+                int uniPatched = 0; string uniErr = "";
+                try
+                {
+                    var dmgT = asm.GetType("Combat.Damage", false);
+                    if (dmgT != null)
+                    {
+                        var dmgMethods = dmgT.GetMethods(AnyStatic);
+                        foreach (var nm in new[] { "DealDamage", "AdjustDamage" })
+                        {
+                            MethodInfo dm = null;
+                            for (int k = 0; k < dmgMethods.Length; k++)
+                            {
+                                var m = dmgMethods[k];
+                                if (m == null || m.Name != nm) continue;
+                                if (m.IsGenericMethodDefinition) continue;
+                                dm = m; break;
+                            }
+                            if (dm == null) { uniErr += nm + ":missing | "; continue; }
+                            try
+                            {
+                                harmony.Patch(dm, prefix: new HarmonyMethod(hook(nameof(DamageCallPrefix))));
+                                patched++; uniPatched++;
+                            }
+                            catch (Exception uex) { uniErr += nm + ":" + uex.GetType().Name + ":" + uex.Message + " | "; }
+                        }
+                    }
+                    else uniErr += "Combat.Damage missing | ";
+                }
+                catch (Exception uex) { uniErr += uex.GetType().Name + ":" + uex.Message; }
+
+                // r40：RollNumberManager.StartChangeNumberByChaosEffect 前缀/后缀 —— choose-session 父链。
+                int choosePatched = 0;
+                try
+                {
+                    var rnT = asm.GetType("RollNumber.RollNumberManager", false);
+                    MethodInfo scm = null;
+                    if (rnT != null)
+                    {
+                        var rnMethods = rnT.GetMethods(Any);
+                        for (int k = 0; k < rnMethods.Length; k++)
+                        {
+                            var m = rnMethods[k];
+                            if (m == null || m.Name != "StartChangeNumberByChaosEffect") continue;
+                            scm = m; break;
+                        }
+                    }
+                    if (scm != null)
+                    {
+                        harmony.Patch(scm,
+                            prefix: new HarmonyMethod(hook(nameof(ChooseSessionPrefix))),
+                            postfix: new HarmonyMethod(hook(nameof(ChooseSessionPostfix))));
+                        patched += 2; choosePatched = 2;
+                    }
+                    else uniErr += "ChooseSession:missing | ";
+                }
+                catch (Exception cex) { uniErr += "ChooseSession:" + cex.GetType().Name + ":" + cex.Message; }
+
                 var bmT = asm.GetType("Combat.BattleWorld.BattleManager", false);
                 var winM = bmT?.GetMethod("Win", Any, null, Type.EmptyTypes, null);
                 if (winM != null) { harmony.Patch(winM, prefix: new HarmonyMethod(hook(nameof(WinPrefix)))); patched++; }
 
                 _enabled = patched > 0;
-                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r39 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "）" + builderSample + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
+                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r40 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "，UniTask调用点=" + uniPatched + "，chooseSession=" + choosePatched + "）" + (uniErr.Length > 0 ? " uniErr=" + uniErr : "") + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
             }
             catch (Exception ex)
             {

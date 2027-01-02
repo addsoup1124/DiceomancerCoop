@@ -1,15 +1,33 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 39 + diagnostic ResolutionTrace; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 40 + diagnostic ResolutionTrace + one sync fix; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   86382998d522f92c6eae9cf90aa490e98af07f6a11b17b066f20397e433d2ea9
+DiceomancerCoop.dll   786952178f5fdc81cdf442992311d51f15516ba144f43a9a7d4c97090d9a2790
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 79/79 tests pass.
-- Round 39 diagnostic build (86382998, 908,288 B, 163 hooks, not packaged in the full zip): ResolutionTrace r39 —
+- Round 40 diagnostic build + one independent sync fix (78695217, 917,504 B, 167 hooks, not packaged in the full zip):
+  ResolutionTrace r40 —
+  async-void same-type overlap: pending>1 pushes an ambiguous placeholder (never attributed, unscoped) and emits
+  async_lease_ambiguous; completion uses a per-type debt model (debt < live => release nothing; debt == live => batch close).
+  UniTask explicit causal registration only for Damage.DealDamage / Damage.AdjustDamage call sites (not 445 state machines):
+  attribution requires the Lease's state-machine token on the call stack; nested calls take the innermost token.
+  SubmitChangeRNumber parent chain via choose-session recorded at RollNumberManager.StartChangeNumberByChaosEffect
+  (session closes when the Submit Lease completes, not at the async UniTask's first await return).
+  SYNC FIX (EnemySync.cs, independent of tracing): ApplyScalePayload now SuppressHpEvents(true) while scaling and
+  ScaleSections suppresses HP events and updates _hpSeen only after a successful SetSectionValue — difficulty scaling
+  no longer re-broadcasts a secondary EnemyHpSetAction. Verified in r40b/r40d: baseline_end hpProduced=0 hpSent=0
+  writersOpened=0 for all 6 difficulty rounds; hp_set_sent only from real player HP edits; ack fingerprint untouched.
+  Final LAN run 2027-01-02 20:42–20:45: A scope_begin/close 111/108, B 129/125; async_lease_ambiguous A 154 / B 113
+  (peak 7, overlap events A 35 / B 31); uniTask:Damage writers A 14 / B 12; SubmitChangeRNumber leases all inherit
+  chooseSession scope (A 6/6, B 6/6, choose_session_end why=submit_completed); unscoped_shared_write A 0 / B 0;
+  mismatches/forks A 0 / B 0. Not covered: instance identity for overlapping async-void state machines (fail-closed,
+  not exact), EnemyPhaseScope lifecycle (label only), Running-at-cleanup, counterspell, GameOver cleanup, nested frames,
+  Spawn/AutoPlay, relic grandchild triggers. See docs/RESOLUTION-TRACE-FINDINGS.md (eighth diagnosis).
+- Round 39 diagnostic build (86382998, 908,288 B, 163 hooks, superseded by r40): ResolutionTrace r39 —
   origin classification now runs before any inheritance (remoteControl excluded before trigger/async/command); only
   identified local command chains (subcommand / commandExec / executing command's own <Execute> state machine) inherit the
   command scope; other / unityUpdate no longer do.

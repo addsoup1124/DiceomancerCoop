@@ -1,7 +1,7 @@
 # REVIEW BRIEF — DiceomancerCoop 0.4.6.36（2026-12-31 快照）
 
 给外部审阅者（GPT）的一页版。完整历史在 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`，重点 §18–§23。
-源码对应：插件**诊断构建** `86382998…`（r39，908,288 B，163 个挂点，含默认关闭的 ResolutionTrace；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；79 tests passed。r32–r39 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，第二轮/第三轮架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§28。r39 已落地：origin 分类先于 Trigger/async/命令继承（`other`/`unityUpdate` 不继承）；34 个 async void 的 Lease 生命周期与 `PendingAsyncVoids` 关帧门（A#S10、B#S89 实证）；`ApplyScalePayload` 的 EncounterBaseline 影子边界（B 5 轮难度包 HP 写入归 baseline，不再 unscoped/进 Scope）；三层标签（Operation/EnemyPhase/Baseline）。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
+源码对应：插件**诊断构建** `78695217…`（r40，917,504 B，167 个挂点，含默认关闭的 ResolutionTrace，并含 `ApplyScalePayload` 二次 HP 广播的独立同步修复；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；79 tests passed。r32–r40 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，第二轮/第三轮架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§29。r40 已落地：async void 同类型重叠 fail-closed（`async_lease_ambiguous` + 完成欠账批量收口）；`Damage.DealDamage/AdjustDamage` 显式 UniTask 因果（栈 token 证明）；`SubmitChangeRNumber` 经 choose-session 继承原操作 Scope；难度缩放二次 HP 广播同步修复（B 6 轮 `baseline_end hpProduced=0`）；r40d `unscoped_shared_write` 两端 0。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
 
 ## 1. 系统模型（务必先理解）
 

@@ -6,10 +6,11 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **908,288 B / SHA256 `86382998D522F92C6EAE9CF90AA490E98AF07F6A11B17B066F20397E433D2EA9`**（第 39 轮**诊断构建**，2027-01-02 03:31:40–03:36:07 双开跑过、已关闭归档；见 §28；含默认关闭的 `ResolutionTrace` 只读诊断 r39，**同步行为未改**——仅在 `EnemySync.ApplyScalePayload` 增加两处诊断调用；79 tests passed）
-  - r39 按 GPT 对 r38 的复审：**origin 分类提前并收紧**（`remoteControl` 先于 Trigger/async/命令被排除；`other`/`unityUpdate`/`none` 不再继承执行中命令，只有 `subcommand`/`commandExec`/当前命令自己的 Execute 状态机续体才继承）；**async void 显式 Lease 生命周期**（扫描到 34 个值类型 async void 状态机：调用点前缀登记、类型级 `MoveNext` 前后缀压/弹栈、`AsyncVoidMethodBuilder.SetResult/SetException` 前缀释放；`TryCloseScope` 新增 `PendingAsyncVoids==0`，不足时 `scope_close_blocked reason=pendingAsyncVoid`）；**EncounterBaseline 影子上下文**（仅 `ApplyScalePayload` 显式 `NoteBaselineBegin/End`；难度缩放 HP 写入归 `#B…` baseline，不进 OperationScope 也不标 unscoped）；三层标签（`Layer=Operation/EnemyPhase`，Baseline 独立对象）。共 **163 个挂点**。
-  - r39 实测（最终构建 `86382998…`，4.5 分钟，A/B 各 4 胜）：A `scope_begin=189 / close_ready=186`、B `247 / 244`；末尾 A/B 都只剩 3 个 unknown 菜单 Scope（`CommandPlot/#S1、CommandSceneTransitAnimation/#S2、CommandSpecialAction/#S3`）。`async_void_begin/end`：A 190/190、B 171/170（B 关闭时 1 个 pending 是 `NumberPopOff`（scope=unscoped，不阻塞 Scope））。`pendingAsyncVoid` 拦截→释放实证：A `#S10 CommandGainGeneratedRelic`（Lease `#A14 RelicManager/<AddTriggeredRelicToPlayerVisual>`，拦住 0.286s 后 `why=async_void_end` 关闭）、A `#S109 CommandCastCard(StoneAxe)`、B `#S89/#S103 CommandEndTurn`（dur 5.672/5.367s）。Baseline：B 5 轮难度包 `#B1..#B5`，`hpProduced=2/4/5/4/6`、`hpSent` 相同、`activeWriters=0、pendingHpSend=0`；`writer_open` origin 分布 B `baseline 21 / asyncVoid 10 / subcommand 36 / other 4`，A `asyncVoid 9 / subcommand 33 / other 8`。scoped+unscoped 守恒：A produced 16 + unscoped 13 = sent 29；B 39 + 12 = 51。**unscoped 只剩两类**：`origin=asyncVoid`（A9/B10，如 `SubmitChangeRNumber` Lease 的 `scope=unscoped、startOrigin=idle:other`）与 `origin=other`（A4/B2，如 `Damage/<DealDamage>…AsyncUniTask` 续体）；`remoteControl` unscoped 0（全进 baseline）；**这两类不再靠 `_executingCommand` 猜测归属**。状态不一致：A 1、B 0；无分叉；各异常计数器 0。
-  - r39 仍未覆盖：Running-at-cleanup、反制、GameOver 清队、真正嵌套帧、Spawn/AutoPlay、遗物→Trigger→孙命令、>20s 未关帧、`skipped_invalid`、Trigger 异常路径；`EnemyPhaseScope` 目前只是 `Layer` 标签（根为 `CommandIntentionFulfill/CommandIntentionTriggered/CommandEnemyDeath`），未独立验证；`other`（UniTask 续体）与 `asyncVoid` 无 Scope 调用点的因果归属待后续把 UniTask 异步链纳入传播。
+- 当前最新源码构建：`DiceomancerCoop.dll` **917,504 B / SHA256 `786952178F5FDC81CDF442992311D51F15516BA144F43A9A7D4C97090D9A2790`**（第 40 轮**诊断构建 + 独立同步修复**，2027-01-02 20:42:20–20:45:07 双开跑过、已关闭归档；见 §29；含默认关闭的 `ResolutionTrace` 只读诊断 r40；**另含 `ApplyScalePayload` 二次 HP 广播的同步修复**（`SuppressHpEvents` + 写成功后 `_hpSeen`），按 GPT 要求作为独立修复标注，见 §29.2；79 tests passed）
+  - r40 按 GPT 对 r39 的复审：**async void 同类型重叠**（`pending>1` 压"歧义占位"→unscoped，`async_lease_ambiguous`；完成侧"欠账"模型：欠账<存活数不释放任何 Lease、欠账==存活数批量关闭 `completed_batch`；r40d 修正在栈顶为占位时也记欠账）；**UniTask 显式因果**（只挂 `Damage.DealDamage/AdjustDamage` 两处，不挂 445 个状态机；`token=<DealDamage>d__/<AdjustDamage>d__`，归属需调用栈出现该 token，嵌套取最内层）；**`SubmitChangeRNumber` choose-session 父链**（`StartChangeNumberByChaosEffect` 前缀记 session，`SubmitChangeRNumber` Lease 继承其 Scope，Submit 完成时收尾）；**难度缩放同步修复**（`ApplyScalePayload` + `ScaleSections` 期间 `SuppressHpEvents(true)`，`_hpSeen` 写入成功后才更新）。共 **167 个挂点**。
+  - r40 实测（最终 `78695217…`，约 2.8 分钟，A/B 各 3 胜）：A `scope_begin=111 / close_ready=108`、B `129 / 125`；末尾 A 只剩 3 个 unknown 菜单 Scope，B 另有 `#S129` 在关闭瞬间 1 个 pendingAsyncVoid（重叠 batch-close 时间窗，非泄漏）。`async_void_begin/end` A 108/108、B 102/102；`async_lease_ambiguous` A 154 / B 113（`asyncPeak=7`、`asyncOverlapEvents` A 35 / B 31）→ 重叠真实存在，r39 LIFO 假设不成立，r40 改为不猜。`unilease_begin/end` A 36/36、B 28/28；`hp_writer_open` origin：A `uniTask:Damage 14 / asyncVoid 4`，B `uniTask:Damage 12 / asyncVoid 7`。`SubmitChangeRNumber` Lease 全部 `origin=chooseSession#C…`（A 6/6、B 6/6），`choose_session_end why=submit_completed` A 8 / B 9。**`unscoped_shared_write` 两端均 0**（r39 的 asyncVoid unscoped 被 choose-session 取代；`other` UniTask 被 token 命中；`uniAmbiguous=0`）。**同步修复验证**：B 6 轮难度包 `baseline_end hpProduced=0 hpSent=0 writersOpened=0 activeWriters=0 pendingHpSend=0`，不再产生二次 `hp_set_sent`；`hp_set_sent` 只剩玩家真实改血；回执指纹与段血/最大血量未改。状态不一致/分叉：r40d A 0 / B 0（r40b A 3 次不一致/1 次分叉）。
+  - r40 仍未覆盖：重叠 async void 实例无法取得实例身份（类型级挂点限制，fail-closed 而非精确匹配）；`EnemyPhaseScope` 仍只是 `Layer` 标签；Running-at-cleanup、反制、GameOver 清队、真正嵌套帧、Spawn/AutoPlay、遗物→Trigger→孙命令、>20s 未关帧、`skipped_invalid`、Trigger 异常路径；`AdjustDamage` 由 idle 路径调用时仍 `scope=unscoped startOrigin=idle:other`（A4/B4）；`ChooseSession` 假设单层。
+  - 上一个诊断构建（r39）：`86382998…`，908,288 B，2027-01-02 03:31–03:36（r39final）；origin 分类提前、async void 显式 Lease + `PendingAsyncVoids` 关帧门、`ApplyScalePayload` 的 EncounterBaseline 影子边界、三层标签。见 §28 与 findings 第七次诊断。
   - 上一个诊断构建（r38）：`63A8909C…`，896,000 B，2027-01-02 00:10–00:27（r38a/r38b/r38c/r38d 四轮）；确认并排除远端 Control 应用在本地命令等待期间的误归（`origin=remoteControl`→unscoped）、定位 unscoped 写者为 `EnemySync.ApplyScalePayload`（难度缩放二次 HP 设值广播）、Trigger 栈身份核对 + AddTrigger Finalizer、CheckIsValid 全类型记录与终态三分类、诊断映射有界化（`_cmdRegs` 终态即移除，墓碑/摘要上限 128/64）。见 §27 与 findings 第六次诊断。
   - 上一个诊断构建（r37）：`6B8EE68B…`，886,272 B，2027-01-01 00:58–01:02；OperationScope 影子追踪（r37a/r37b 共 550 个 Scope 开始、548 闭合；B 端 14 个出牌 Scope 重现 Finish 后遗物 HP 归回原 Scope；B 端 4 条 unscoped 写入后来在 r38 定位为难度缩放应用）。见 §26 与 findings 第五次诊断。
   - 上一个诊断构建（r36）：`6954AFC1…`，871,424 B，2027-01-01 00:39–00:43；去掉 20 秒硬删帧、Finish/Resolve 对象身份关联、CommandFinished 按命令身份处理、清队两阶段确认、HP 四阶段/writer 租约；57 帧 0 误配，抓到 Finish 后 CommandTriggeredRelic 写 HP 反例（见 §25 与 findings 第四次诊断）。
@@ -40,7 +41,7 @@
   `485B…` 在 00:49–00:51 验证过快照门；
   79 tests passed。A/B 实例已正常关闭，A 配置已恢复。
 - 当前完整包 `build\dist\DiceomancerCoop-0.4.6.36-full.zip` **已于第 31 轮重打**：1,184,455 B / zip SHA256 `240AA5F81A303E9CC3E4715DBC8F6E6819A7DDFEE433581CB20988C0689813FF`，内含插件 `ED63BE93…` + Core `FB98BE83…`；备份：`build/backups/DiceomancerCoop-0.4.6.36-full.pre-r31-20261231.zip`（第 29 轮包），更早见 §22.7 / §20.7。
-  - **r32–r39 只加诊断（ResolutionTrace，默认关闭），未改同步/未重打 zip**；要出包需等架构改动落地并验证后再打（或单独把诊断开关一起打进包）。
+  - **r32–r40 只加诊断（ResolutionTrace，默认关闭）；r40 另含一处独立同步修复（见 §29.2），未重打 zip**；要出包需等架构改动落地并验证后再打（或单独把诊断开关一起打进包）。
 - A 配置已恢复正常（`UseSteam=true / SteamMode=GameAppId`）；B 保持 LAN。
   下次测试若临时改 A，测试后仍要恢复 `build\tmp\dualtest-stage1-20261215\diceomancer.coop.cfg.A.before`。
 - 长跑的两个 Diceomancer 进程已正常关闭；下次部署前仍应检查。
@@ -1172,7 +1173,7 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 - 初始错误：本地 git 用了 `8295617+Addsoup@users.noreply.github.com` → 4 个提交被 GitHub 归到陌生人 `Addsoup`。已把全部提交作者/提交者改写为 `addsoup1124 <304727122+addsoup1124@users.noreply.github.com>` 并 `--force-with-lease` 强推；GitHub commits API 已核对 author/committer 均为 addsoup1124。**contributors 统计/侧栏曾仍显示缓存里的 Addsoup（contributions:1）**，属 GitHub 统计缓存；若长期不刷新需再处理。
 - r39 提交：`ee58057ff41ecc1bc3fd05025f0490b0e8fc5559`（diag r39 + findings + 文档；其后的 main 仅追加本节状态更新）；r38 提交：`3ad6c39`；r37 提交：`075a22b`；r36 提交：`0f46610`；更早历史：`c18efba` diag r35、`70d2908` diag r34、`7963ef7` diag r32、`5b7acb2` 第二轮追问、`2c9c2c3` 初始源码快照。本地干净仓库：`D:\deepseek-harness\default-workspace\diceomancer-coop\github-export\DiceomancerCoop`（remote `https://github.com/addsoup1124/DiceomancerCoop.git`，git config user.name=addsoup1124 / user.email=304727122+addsoup1124@users.noreply.github.com）；推送使用本机 Git Credential Manager 缓存的凭据，无需 gh CLI。
 - 仓库内容：`src/Diceomancer.Coop.Core`、`src/Diceomancer.Coop.Plugin`（含 ui PNG、ResolutionTrace.cs 等）、`tests`（79 passed）、`lib/LiteNetLib.dll/xml`（MIT 第三方）、`docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`、`docs/REVIEW-BRIEF.md`、`docs/ARCH-REVIEW-FOLLOWUP.md`、`docs/RESOLUTION-TRACE-FINDINGS.md`、`DESIGN.md`、`README.md`、`VERSION.txt`、`.gitignore`。**不含**游戏文件/反编译/本地化/游戏 DLL/BepInEx 二进制/日志/cfg/存档/截图/zip。未选开源许可证（README 注明公开仅供审阅）。
-- 给 GPT 的关键文档：`README.md` → `docs/REVIEW-BRIEF.md` → `docs/HANDOFF…` §18–§28 → `docs/ARCH-REVIEW-FOLLOWUP.md` → `docs/RESOLUTION-TRACE-FINDINGS.md`（r32–r39 证据与三层边界/async void/AsyncBaseline 讨论）。
+- 给 GPT 的关键文档：`README.md` → `docs/REVIEW-BRIEF.md` → `docs/HANDOFF…` §18–§29 → `docs/ARCH-REVIEW-FOLLOWUP.md` → `docs/RESOLUTION-TRACE-FINDINGS.md`（r32–r40 证据、三层边界、async void 重叠、UniTask 显式因果、choose-session、难度缩放同步修复）。
 - 维护：以后在干净仓库提交前确认 `git config user.name`/`user.email` 是 addsoup1124 的 noreply；push 用 `git push origin main`（重写历史才用 --force-with-lease）。
 
 ## 25. 第 36 轮（2027-01-01 00:39–00:43）：r36 诊断器身份修正 + 双开实测
@@ -1346,3 +1347,46 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 ### 28.5 结论 / 下一步
 - r39 完成 GPT 对 r38 复审的三项 P0：origin 提前与收紧（`other`/`unityUpdate` 不再继承）、async void 生命周期（`PendingAsyncVoids` 真实拦门并释放，A#S10/B#S89 实证）、`ApplyScalePayload` 的 EncounterBaseline 影子边界（B 5 轮、21 条 HP 写入归 baseline）。三层模型（EncounterBaseline / OperationScope / EnemyPhaseScope 标签）已在诊断中建立。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。下一步（r40）：① 给 UniTask 异步链（Damage/<DealDamage>…、SubmitRNumberChange…）做因果 Lease 或显式调用点登记，把 `other`/asyncVoid-null 两类 unscoped 收敛；② 补 P1 覆盖（Running-at-cleanup、反制、GameOver、嵌套、Spawn/AutoPlay、遗物孙命令）；③ 同步修复（单独提交/测试）：`ApplyScalePayload` 期间 `SuppressHpEvents(true)` + 写前 `_hpSeen`，并双开验证难度包/回执指纹/段血比例/真实玩家改血。
+
+## 29. 第 40 轮（2027-01-02 20:26–20:45）：async void 重叠、UniTask 显式因果、choose-session、难度缩放同步修复（r40）
+
+> 诊断部分仍默认关闭（`DICE_COOP_RESOLUTION_TRACE=1`）。**本轮另含一处独立同步修复**（`ApplyScalePayload` 二次 HP 广播），按 GPT 要求单独标注，见 §29.2；不启动 Ticket、不做正式 ResolutionGroup。
+
+### 29.1 构建 / 运行 / 现场
+- 最终插件 `DiceomancerCoop.dll` **917,504 B / `786952178F5FDC81CDF442992311D51F15516BA144F43A9A7D4C97090D9A2790`**（**167 个挂点** = r39 的 163 + `Damage.DealDamage/AdjustDamage` 前缀 2 + `StartChangeNumberByChaosEffect` 前后缀 2）；Core `FB98BE83…` 未变；79 tests passed。
+- r40a `B88C69F7…`（首版 UniTask + 重叠，无同步修复）归档 `build/incoming/fullauto-0.4.6.36-20270102-2027-r40-first/`（A 1,207,954 B / B 1,300,951 B）。
+- r40b `8C9944DC…`（最内层 token + 同步修复 + choose-session 修正）归档 `...-20270102-2032-r40-syncfix/`（A 1,095,860 B / B 1,152,789 B）。
+- r40c `4037031A…`（choose-session 终点改为 Submit 完成）归档 `...-20270102-2037-r40-final/`（A 1,352,663 B / B 1,458,729 B）。
+- **r40d（最终）`78695217…`**：A 20:42:20 / B 20:42:36 启动、20:45:07 关闭；归档 `...-20270102-2042-r40-verify/`（A-host 1,126,583 B SHA `A890C386…`；B-client 1,285,912 B SHA `076DFD07…`）。
+- 环境同 r39（`DICE_COOP_AUTO=force`、`DICE_COOP_AUTOSTART=1`、`DICE_COOP_AUTOLINK=1`、`DICE_COOP_AUTO_TRAVEL_CLIENT=1`、`DICE_COOP_PLAY=2`、`DICE_COOP_ALLOW_DIRECT=1`、`DICE_COOP_RESOLUTION_TRACE=1`）；SAVE_TAG R40A..R40J；A 跑前 LAN、跑完已还原 Steam/GameAppId；无残留进程；zip 仍为 r31。
+
+### 29.2 改了什么
+- **诊断（`ResolutionTrace.Scope.cs` / `ResolutionTrace.cs`，默认关闭）**：
+  - `AsyncLease` 增 `Owner/Kind/ChooseSessionId/Ambiguous`；`UniLease`、`BaselineScope` 保持；`CreateAsyncLeaseForType` 记录 `pendingSameType/peak/OVERLAP`；`AsyncVoidMoveNextPrefix`：`pending==1` 唯一压入、`pending>1` 压歧义占位 + `async_lease_ambiguous`；`OnAsyncVoidCompleted`：唯一关闭 / 重叠欠账（`_asyncCompletionDebt`，欠账==存活数批量 `completed_batch`）；`_asyncPeakByType/_asyncPeakOverall/_asyncOverlapEvents/_asyncAmbiguousCount`。
+  - UniTask：`NoteUniLeaseBegin(kind, matchToken)` / `NoteUniLeaseEnd` / `MatchUniLeaseByStack`（最内层 token，同 token 多 Lease 同 Scope 取最近、不同 Scope 才 `uniTask(ambiguous)`）；`DamageCallPrefix` 挂 `Combat.Damage.DealDamage/AdjustDamage` 前缀（按名称扫描，不用 `Type.EmptyTypes`）；`CloseUniLeasesForScope` 在 `cmd_terminal` / `TeardownClosedScope` 释放；`CurrentScopeForHp` 顺序新增 2b `uniTask`。
+  - choose-session：`NoteChooseSessionBegin/End`、`CurrentScopeForSubmitChangeRNumber`；`StartChangeNumberByChaosEffect` 前后缀（`ChooseSessionPrefix/Postfix`，Postfix 只记 `choose_session_open`，不关 session）；`CloseAsyncLease` 在 Submit Lease 结束时 `submit_completed`；下一 session 开始收尾上一轮。
+  - Install：新增 `uniPatched`（2）、`choosePatched`（2），启动日志 "ResolutionTrace r40 … 167 个挂点"；`MapStats` 增 `asyncPeak/asyncOverlapEvents/asyncAmbiguous/uniLeases/uniBegin/uniEnd/uniAmbiguous/chooseSession`。
+- **同步修复（`EnemySync.cs`，独立于诊断；请单独审阅/提交）**：
+  - `ApplyScalePayload`：`_applying = true;` 后加 `SuppressHpEvents(true);`，`finally` 里 `SuppressHpEvents(false);`（在 `_applying=false` 前）。
+  - `ScaleSections`：内部 `needSuppress = !HpEventsSuppressed; if (needSuppress) SuppressHpEvents(true);` → `try { … SetSectionValue(sec, wantInt); _hpSeen[enemyId+":"+i] = wantInt; … } finally { if (needSuppress) SuppressHpEvents(false); }`；`_hpSeen` 从"写前登记"改为**写入成功后**登记；`enemyId = BattleIdOf(enemy)`。
+  - 原因与验证见 §29.3；影响：难度缩放不再二次广播 `EnemyHpSetAction`；`ScaleFingerprint`（只读段上限）/`EnemyScaleAckAction` 未改；`SetMaxHpOf`/比例搬运未改。
+- `DamageEvents.cs`/`GameAdapterBridge.cs`/`DiceCoopPlugin.cs` 无改动。
+
+### 29.3 实测（r40d 最终 + 前几轮）
+- **async void 重叠**：r39final 日志已有同类型重叠（`OrbHolderForSubGame/<PutOrb>` 峰值 7、`EnemyIntentionBase/<Initialize>` 峰值 4、`NumberPopOff` 峰值 4）；r40d `asyncPeak=7`、`asyncOverlapEvents` A 35 / B 31、`async_lease_ambiguous` A 154 / B 113；A/B `async_void_begin/end` 108/108、102/102。**r39 的 LIFO 在重叠类型上不成立**；r40 重叠时不归属（歧义占位→unscoped），完成按类型欠账批量收口（`completed_batch` A 59 / B 42；`completed` A 49 / B 60）。
+- **UniTask**：`unilease_begin/end` A 36/36、B 28/28（r40d）；`hp_writer_open` origin `uniTask:Damage` A 14 / B 12；`unilease` 绝大多数 `startOrigin=command`（如 `Damage.DealDamage scope=#S76/#S72/#S58`）。`AdjustDamage` 有 idle 调用（`scope=unscoped startOrigin=idle:other` A4/B4）。`uniAmbiguous=0`（r40b 修正后）。r40a 曾因父级 token 误判 `uniTask(ambiguous)` A6/B10。
+- **SubmitChangeRNumber**：r40a 全部 `scope=unscoped startOrigin=idle:other`（r39 行为）；r40c/r40d 全部 `scope=#S… origin=chooseSession#C…`（r40d A 6/6、B 6/6；r40c A 5/5、B 6/6）；`choose_session_end why=submit_completed`（r40d A 8 / B 9）。`choose_session_begin` 的 `scope` 例：A `#S16/#S30/#S34/#S54/#S60/#S69`，B `#S16/#S28/#S51/#S55/#S61/#S70`。
+- **同步修复**：r40b B 4 轮、r40d B 6 轮难度包 `baseline_end … hpProduced=0 hpSent=0 writersOpened=0 activeWriters=0 pendingHpSend=0`；`hp_set_sent` 仅真实玩家改血（r40b B 5 条）；`[难度] 已应用房主第 N 轮难度包：… 指纹=…` 正常；后续真实伤害仍广播（`hp_event_produced/sent` 中 `uniTask:Damage`、`asyncVoid` 正常）。
+- **r40d 计数**：A `scope_begin=111 / close_ready=108`、B `129 / 125`；`scope_close_blocked` A 12（`pendingAsyncVoid×9 + unknownTerminal×3`）、B 15（`pendingAsyncVoid×12 + unknownTerminal×3`）；`closedByAsyncVoidEnd` A 9/9、B 12/12；`unscoped_shared_write` **A 0 / B 0**；状态不一致/分叉 **A 0 / B 0**（r40b A 3/1）。
+- **末尾未关闭**：A 仅 `#S1/#S2/#S3` 三个 unknown 菜单 Scope；B 多一个 `#S129 CommandCastCard(Block)` 关闭瞬间 `pendingAsyncVoid=1`（`NumberPopOff` 重叠 batch-close 时间窗，r40c 已实证；r40d 中 `closedByAsyncVoidEnd` 12/12 全匹配，属进程关闭截断，非泄漏；`asyncLeases` 关前 map 0–1）。
+- 异常计数均 0（`async_void_error/exception`、`unilease_error`、`unilease_end_unmatched`、`choose_session_error`、`baseline_close_blocked`、`cleanup_error`、`finish_complete_contradiction`、`trigger_end_unknown/out_of_order` 等）。
+
+### 29.4 未覆盖 / 限制
+- 重叠 async void 无实例身份（HarmonyX 对值类型 `MoveNext` 不能注入 `__instance`）：r40 是 fail-closed（歧义→unscoped、完成欠账批量），不是精确匹配；`#S129` 的 pending 窗口是证据。
+- `EnemyPhaseScope` 仍仅 `Layer` 标签；Running-at-cleanup、反制、GameOver 清队、真正嵌套帧、Spawn/AutoPlay、遗物→Trigger→孙命令、>20s 未关帧、`skipped_invalid`、Trigger 异常路径未覆盖；`ChooseSession` 假设单层。
+- r40d `hp_writer_open` 仍有 `asyncVoid` 4/7 条（Scope 为 null 的 asyncVoid 续体）；本样本未产生对应 HP 事件，`unscoped=0` 不是"不存在"的保证。
+- 同步修复与诊断在同一构建/提交中，但改动点已在 §29.2 明确标注；回退时仅需还原 `EnemySync.cs` 两处（`ApplyScalePayload` 的 Suppress 两行、`ScaleSections` 的 Suppress 包裹与 `_hpSeen` 时机）。
+
+### 29.5 结论 / 下一步
+- r40 完成 GPT 对 r39 复审的 P0/P1：重叠验证（发现并 fail-closed）、UniTask 显式因果（只挂两处，token 证明）、SubmitChangeRNumber 父链（choose-session）、难度缩放同步修复（独立验证）。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。下一步 r41：收敛剩余未识别异步来源（`AdjustDamage` idle 调用、asyncVoid 无上下文写入）；补 P1 覆盖；把同步修复拆出单独提交/回归测试；对重叠实例身份承认边界或探索替代注入方案（如 `AsyncVoidMethodBuilder.Start` 泛型包装）。
