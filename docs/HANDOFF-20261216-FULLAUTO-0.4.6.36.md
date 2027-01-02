@@ -6,12 +6,11 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **940,544 B / SHA256 `B8A82F624A0480E0AE37EC6C4DB5FC63D66F7F95DB406EF88A987E80166B1228`**（第 47 轮**诊断构建 + 探针加固**，2027-01-02 23:36:49–23:39:22 最终回归过、已关闭归档；见 §36；含默认关闭的 `ResolutionTrace` 只读诊断 r47 + 默认关闭的 `DICE_COOP_UNITASK_PROBE=1` 与 `DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve[仅置标记+回读校验]|gameover_at_finish`；**141 tests passed**）
-  - r47 按 GPT 对 r46 的复审（**不改 UniTask 模型、不新增挂点 173 个不变、不改同步行为**）：**① `_isCountered` 反射定位加固**——新增 `FindInstanceFieldInHierarchy` 逐级 `BaseType`（`DeclaredOnly`）查找（`GetField` 不返回基类 private 字段），记录 `declType`，`SetValue(card,true)` 后 `GetValue` 回读确认并打 `lifecycle_probe_counter_verify`；**② 更正 `InBattleSeats()` 与 `SameBattleAs()` 混写**——`BattleScope.InBattleSeats()` 严格按 `InBattle==1 && BattleId==myId` 过滤、**没有** `NodeIndex` 兜底；`NodeIndex` 兜底只在 `SameBattleAs()`（报文接收路径）；**③ BattleScope 竞态日志实证**——r45 最终版 @#8：A 23:00:50.306 发全量 `0,6,4`；B 23:00:50.321 自己发 Δ3（0,3,4→0,6,4）**同一毫秒**应用 A 的全量；A 23:00:50.338 才收到 Δ3 变 7/60 → @#8 本地 7/60 vs 对方 10/60。`CmdBusy()` 发全量时必为 false（否则不发）；`CommandSync.ApplyingRemote` 只在命令/出牌/意图/镜像时置位，HP 增量（kind 40/42）不经过它。
-  - r47 实测（`B8A82F62…`）：counter 轮（23:32:18–23:34:40，A 开探针/B 不开，各 3 胜；归档 `...-20270102-2332-r47-counter/`，A 1,117,270 B `9AE57EDE…`、B 1,092,774 B `DD392ECE…`）：`lifecycle_probe_counter_inject card=Javelin runtimeType=CardBase declType=CardBase` → `lifecycle_probe_counter_verify _isCountered=true (readback ok)` → `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered` → `cmd_terminal completed`；A `unilease` 26/26、B 17/17；0 不一致。
-  - r47 最终回归（`B8A82F62…`，23:36:49–23:39:22，约 2.5 分钟，两端探针均未开）：安装日志 `ResolutionTrace r47`、173 挂点；**0 条 probe 事件**；A/B 各 3 胜；`unilease` A **18/18**、B **24/24** 全 `unilease_terminal:completed`；choose_session 8/8 与 11/11；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。归档 `...-20270102-2336-r47-final/`（A 1,066,932 B `F263A414…`；B 1,350,993 B `B8C3DE94…`）。
-  - r47 未覆盖：`_isCountered` 本轮运行时类型即 `CardBase`（未实际走派生类分支，但查找已不依赖具体类型）；BattleScope 竞态**未修**（仅日志实证 + 修法方向）；反制/Running-at-cleanup 仍为探针注入；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
-  - 上一个诊断构建（r46）：`8457A042…`，939,520 B，2027-01-02 23:11–23:21；反制探针改为仅置 `_isCountered`、注释修正、BattleScope 分析；141 tests passed。见 §35 与 findings 第十四次诊断。
+- 当前最新源码构建：`DiceomancerCoop.dll` **940,544 B / SHA256 `498923EEDAD1139E73E989E34A1DA5BCEB660F8ACB784347B0697E47CDC1509C`**（第 48 轮**文档/注释更正 + 探针时序**，2027-01-03 验证过、已关闭归档；见 §37；含默认关闭的 `ResolutionTrace` 只读诊断 r48 + 默认关闭的 `DICE_COOP_UNITASK_PROBE=1` 与 `DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve[仅置标记+回读校验]|gameover_at_finish`；**141 tests passed**）
+  - r48 按 GPT 对 r47 的复审（**不改 UniTask 模型、不新增挂点 173 个不变、不改同步行为**）：**① 更正 HP 通道口径**——`DamageEvents` 的 kind 42 与 `EnemySync.EmitHpSet` 的 kind 39 都调用 `Sync.Send` → Control 通道（不是 `SendOrdered`；`SendOrdered` 全仓无调用方）；`IsValueKind` 白名单含 23/39、不含 40/42；kind 23 全量 与 kind 42 增量之间**没有共享 revision / 因果序号**。**② 注释对齐**——`Sync.SendOrdered()` 标为「历史方法（当前无调用方）」；`EnemySync.ApplyHpDeltaBatch()` 改为「一条原子 Control 消息（Kind 42，不是有序动作）」。**③ 探针时序**——`lifecycle_probe_counter_inject` 移到 `SetValue` + 回读确认之后。**④ 文档同步**——README `79 tests` → `141 tests`；REVIEW-BRIEF 标题 → `（2027-01-03 快照，r48）`。
+  - r48 实测（`498923EE…`）：counter 轮（23:56:38–23:58:18，A 开探针/B 不开，各 2 胜；归档 `...-20270103-2356-r48-counter/`，A 686,453 B `4E1AB1A9…`、B 746,212 B `4D5F9485…`）`lifecycle_probe_counter_inject`（在回读之后）→ `lifecycle_probe_counter_verify` → `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered`；A `unilease` 20/20、B 16/16；0 不一致。最终回归（23:58:40–00:01:15，探针全关；归档 `...-20270103-2358-r48-final/`，A 1,104,775 B `7143A67C…`、B 1,113,010 B `F4D0EB12…`）：`ResolutionTrace r48`、173 挂点、0 probe；A/B 各 3 胜；`unilease` A 31/31、B 19/19 全 completed；choose_session 9/9 与 8/8；unscoped 0/0；状态不一致 0/0、分叉 0/0。
+  - r48 未覆盖：未修同步（HP revision 方案待单独同步分支）；反制/Running-at-cleanup 仍为探针注入；BattleScope 竞态未修；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
+  - 上一个诊断构建（r47）：`B8A82F62…`，940,544 B，2027-01-02 23:32–23:39；`_isCountered` 逐级 BaseType + 回读、InBattleSeats/SameBattleAs 更正、BattleScope 竞态日志实证；141 tests passed。见 §36 与 findings 第十五次诊断。
   - 上一个诊断构建（r45）：`F1D64191…`，939,520 B，2027-01-02 22:59–23:02；生命周期 P1 定向取样（反制 + Running-at-cleanup）、更正 r44 盘点口径；141 tests passed。见 §34 与 findings 第十三次诊断。
   - 上一个诊断构建（r44）：`CFCD0F06…`，936,960 B，2027-01-02 22:28–22:31；延迟回收边界单测 + 探针 D、P1 样本盘点；141 tests passed。见 §33 与 findings 第十二次诊断。
   - 上一个诊断构建（r43）：`96C0878E…`，933,888 B，2027-01-02 22:03–22:06；欠账模型严格 == / 存活数变化清账 / 超额 fail-closed、UniTask 自测入口（并发两 Lease + SetException）；127 tests passed。见 §32 与 findings 第十一次诊断。
@@ -1601,7 +1600,7 @@ r45 最终版 @#8（A 本地 7/60 vs 对方 10/60）时间线（A=房主、B=客
 - A 23:00:50.338 才收到 B 的 Δ3 并应用：`hp_event_received kind=deltaBatch from=1 … Applied`，A 变 7/60；
 - A 23:00:50.721 报 `状态不一致 @#8`：本地 7/60 vs 对方 10/60。
 - 两道闸门：`CmdBusy()` 发全量时必为 false（`EnemySync.Tick` 1251 行，否则不发；A 23:00:50.321 日志 `命令忙=0 在途=0`）；`CommandSync.ApplyingRemote` 只在命令/出牌/意图/镜像时置位（`CastSync`、`CommandMirror`、`CommandSync`、`IntentionSync`、`RequestCast`、`TurnGate`），**HP 增量（kind 40/42）不经过它**。
-- 全量走 `Sync.Send`（非定序 Control，`IsValueKind(23)=true` LWW），HP 增量走 `SubmitAction` 定序（kind 40/42）。r47 未改同步；修法方向：全量带「已应用到的最新增量序号」/全量落地时按序重放增量/延后一轮发全量；不要简单把 `EnemyStateAction` 全改定序（它还承担新加入同场玩家补齐）。
+- 全量走 `Sync.Send`（Control 通道，`IsValueKind(23)=true` LWW）；HP 增量同样走 `Sync.Send`（Control 通道；`SendOrdered` 无调用方，见 r48 更正）。r47/r48 未改同步；修法方向：遭遇内共享 HP revision（全量携带已包含的 revision，接收端按 revision 判断先后/重放），不要简单把 `EnemyStateAction` 全改定序。
 
 ### 36.4 最终回归（`B8A82F62…`，940,544 B，23:36:49–23:39:22，约 2.5 分钟，两端探针均未开）
 - 安装日志 `ResolutionTrace r47`、173 挂点、**0 条 probe 事件**；A/B 各 3 胜；`unilease` A **18/18**、B **24/24** 全 `unilease_terminal:completed`；choose_session 8/8 与 11/11；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。归档 `...-20270102-2336-r47-final/`（A 1,066,932 B `F263A414…`；B 1,350,993 B `B8C3DE94…`）。
@@ -1610,4 +1609,28 @@ r45 最终版 @#8（A 本地 7/60 vs 对方 10/60）时间线（A=房主、B=客
 - `_isCountered` 未走派生类分支；BattleScope 竞态未修（仅日志实证 + 修法方向，待单独同步分支）。
 - 反制/Running-at-cleanup 仍为探针注入；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
 - 仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；zip 仍为 r31。
+
+
+## 37. 第 48 轮（2027-01-03）：HP 通道口径更正（两条路径都在 Control 通道）；`SendOrdered`/`ApplyHpDeltaBatch` 注释对齐；探针 inject 后移；README/REVIEW-BRIEF 同步（r48）
+
+> 诊断默认关闭；探针默认关闭。**未改 UniTask 模型、未新增挂点（173 个）、未改同步行为**（`Sync.cs`/`EnemySync.cs` 仅注释行变化）。不启动 Ticket、不做正式 ResolutionGroup。
+
+### 37.1 更正 HP 通道口径（GPT 复审 §1，关键）
+- `DamageEvents.cs` 213–215：`Sync.Send(new EnemyHpDeltaBatchAction{…})`（注释明写「仍走 Control 通道」）；`EnemySync.EmitHpSet` 2132：`Sync.Send(new EnemyHpSetAction{…})`；`Sync.SendOrdered` **全仓无调用方**；`IsValueKind()` 白名单 `23,24,26,28,31,32,33,39`（含 23/39，**不含 40/42**）。
+- 结论：kind 23 全量 与 kind 42 增量都在 Control 通道，**没有共享 revision / 因果序号**；kind 42 连 LWW 都不经过。r47 的覆盖现象不因此被推翻，反而更准确：快照先发出不代表先于客机自己的伤害结果生效。
+- 修法方向：遭遇内共享 HP revision（全量携带已包含的 revision，接收端按 revision 判断先后/重放）；不要只加 `CmdBusy()` 等待；不建议把全量统一进 ActionLog。r48 未改同步，留待单独同步分支。
+
+### 37.2 注释对齐
+- `Sync.SendOrdered()` XML 注释改为「历史方法（当前无调用方）」；`EnemySync.ApplyHpDeltaBatch()` 注释改为「一条原子 Control 消息（Kind 42，不是有序动作），不在 IsValueKind 白名单、与 kind 23 无共享 revision」。
+
+### 37.3 探针时序
+- `ResolutionTrace.LifecycleProbe.cs`：`lifecycle_probe_counter_inject` 移到 `SetValue` + `GetValue` 回读确认之后（失败时只出 `lifecycle_probe_error`）。
+
+### 37.4 文档同步
+- README 目录说明 `79 tests` → `141 tests`；REVIEW-BRIEF 标题 `（2026-12-31 快照）` → `（2027-01-03 快照，r48）`；findings r46/r47 与 §36 的 HP 通道口径已按 §37.1 更正。
+
+### 37.5 回归与限制
+- 最终构建 `498923EEDAD1139E73E989E34A1DA5BCEB660F8ACB784347B0697E47CDC1509C`（940,544 B，173 挂点；安装日志 r48）；Core `FB98BE83…` 未变；**141 tests passed**。
+- 探针全关回归：见本轮日志归档；反制探针复跑确认 inject 在 verify 之前相邻出现、链路不变。
+- 未修同步（HP revision 待单独分支）；反制/Running-at-cleanup 仍为探针注入；BattleScope 竞态未修；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`；仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；zip 仍为 r31。
 

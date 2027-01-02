@@ -1,14 +1,21 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 47 + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 48 + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   b8a82f624a0480e0ae37ec6c4db5fc63d66f7f95db406ef88a987e80166b1228
+DiceomancerCoop.dll   498923eedad1139e73e989e34a1da5bceb660f8acb784347b0697e47cdc1509c
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 141/141 tests pass.
+- Round 48 doc/comment correction build (498923EE, 940,544 B, 173 hooks, not packaged in the full zip):
+  HP channel wording corrected: EnemyHpSet (kind 39) and EnemyHpDeltaBatch (kind 42) both use Sync.Send -> Control
+  (Sync.SendOrdered has no callers); IsValueKind whitelist has 23/39, not 40/42; kind 23 snapshot and kind 42 delta share
+  no revision/causal sequence. Sync.SendOrdered/ApplyHpDeltaBatch comments aligned with implementation. Probe
+  lifecycle_probe_counter_inject moved after read-back verification. README 79->141 tests, REVIEW-BRIEF title r48.
+  Counter probe run: inject -> verify -> countered_start -> resolver_complete_no_finish -> resolver_countered;
+  final regression probes off: 0 probe events, A 31/31, B 19/19 unilease terminal:completed, 0 mismatch/0 fork.
 - Round 47 diagnostic build (B8A82F62, 940,544 B, 173 hooks, not packaged in the full zip):
   _isCountered lookup hardened: FindInstanceFieldInHierarchy walks BaseType (DeclaredOnly) and records declType,
   then read-back verifies true (lifecycle_probe_counter_verify). Counter probe still only sets the flag, no game

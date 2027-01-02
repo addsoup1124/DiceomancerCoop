@@ -1,7 +1,7 @@
-# REVIEW BRIEF — DiceomancerCoop 0.4.6.36（2026-12-31 快照）
+# REVIEW BRIEF — DiceomancerCoop 0.4.6.36（2027-01-03 快照，r48）
 
-给外部审阅者（GPT）的一页版。完整历史在 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`，重点 §18–§23。
-源码对应：插件**诊断构建** `B8A82F62…`（r47，940,544 B，173 个挂点，含默认关闭的 ResolutionTrace、UniTask 自测入口与生命周期探针；同步修复与 r41 相同，已拆到 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；141 tests passed。r32–r47 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§36。r47 已落地：`_isCountered` 反射定位改为逐级 BaseType + 回读校验（不依赖派生类运行时类型）；更正 `InBattleSeats()` 无 NodeIndex 兜底（只有 `SameBattleAs()` 有）；BattleScope 竞态日志实证——A 23:00:50.306 全量快照被 B 23:00:50.321 应用，同毫秒 B 发自己的 Δ3，A 23:00:50.338 才收到 → @#8 本地 7/60 vs 对方 10/60；`CmdBusy()` 发全量时必为 false，`ApplyingRemote` 不覆盖 HP 增量（kind 40/42）。未修同步，留待单独分支。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
+给外部审阅者（GPT）的一页版。完整历史在 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`，重点 §24–§37。
+源码对应：插件**诊断构建** `498923EE…`（r48，940,544 B，173 个挂点，含默认关闭的 ResolutionTrace、UniTask 自测入口与生命周期探针；同步修复与 r41 相同，已拆到 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；141 tests passed。r32–r48 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§37。r48 已落地：更正 HP 通道口径——`EnemyHpSet`（kind 39）与 `EnemyHpDeltaBatch`（kind 42）都走 `Sync.Send` → Control 通道（`SendOrdered` 全仓无调用方）；`IsValueKind` 白名单含 23/39、不含 40/42；kind 23 全量与 kind 42 增量之间无共享 revision。`Sync.SendOrdered()`/`ApplyHpDeltaBatch()` 注释已对齐实现；`lifecycle_probe_counter_inject` 移到回读验证之后；README 79→141 tests、REVIEW-BRIEF 标题已同步。r47 已用 r45 日志实证全量快照可覆盖在途 Δ 批（A 23:00:50.306 发全量、B 23:00:50.321 同毫秒发 Δ3 并应用全量、A 23:00:50.338 才收到 Δ3 → 本地 7/60 vs 对方 10/60）。未修同步（HP revision 方案待单独同步分支）。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
 
 ## 1. 系统模型（务必先理解）
 

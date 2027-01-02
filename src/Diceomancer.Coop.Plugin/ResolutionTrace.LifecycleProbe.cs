@@ -85,10 +85,6 @@ namespace Diceomancer.Coop.Plugin
                     Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve: _isCountered(bool) not found in type hierarchy of " + card.GetType().FullName);
                     return;
                 }
-                Emit("lifecycle_probe_counter_inject", -1, -1,
-                    "card=" + NameOf(card) + " runtimeType=" + card.GetType().Name + " declType=" + (declType != null ? declType.Name : "?") +
-                    " resolve=" + ObjId(resolveCmd) +
-                    " note=r47 探针仅置 CardBase._isCountered=true（不调用游戏方法；逐级 BaseType 定位并回读确认）；随后 Execute 自己检查 IsCardCountered() 并走一次真实反制分支");
                 f.SetValue(card, true);
                 bool verify = false;
                 try { verify = f.GetValue(card) is bool && (bool)f.GetValue(card); } catch { }
@@ -97,6 +93,11 @@ namespace Diceomancer.Coop.Plugin
                     Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve: _isCountered SetValue 回读不是 true（declType=" + (declType != null ? declType.Name : "?") + "）");
                     return;
                 }
+                // r48：inject 事件移到回读验证成功之后（GPT 复审 §2：避免写入失败时先出现 inject 再出现 error）。
+                Emit("lifecycle_probe_counter_inject", -1, -1,
+                    "card=" + NameOf(card) + " runtimeType=" + card.GetType().Name + " declType=" + (declType != null ? declType.Name : "?") +
+                    " resolve=" + ObjId(resolveCmd) +
+                    " note=r48 探针仅置 CardBase._isCountered=true（不调用游戏方法；逐级 BaseType 定位并回读确认）；随后 Execute 自己检查 IsCardCountered() 并走一次真实反制分支");
                 Emit("lifecycle_probe_counter_verify", -1, -1,
                     "card=" + NameOf(card) + " declType=" + (declType != null ? declType.Name : "?") + " _isCountered=true (readback ok)");
             }

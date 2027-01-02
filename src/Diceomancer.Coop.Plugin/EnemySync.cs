@@ -2232,10 +2232,11 @@ namespace Diceomancer.Coop.Plugin
         }
 
         /// <summary>
-        /// 一次伤害事件可能同时打掉同一只怪的多段血。发送端把这一组变化量作为**一条**有序动作
-        /// （EnemyHpDeltaBatchAction，Kind 42）发出；接收端在这里一次性应用所有段，
-        /// 动作落账后才采校验和。发送端本地是“两段都已经变了”，接收端应用完这条动作后也是；
-        /// 逐段发两条 delta 的旧做法会让第一段的校验和一边 5/40、一边 6/40（r28 @#54 实测）。
+        /// 一次伤害事件可能同时打掉同一只怪的多段血。发送端把这一组变化量作为**一条原子消息**
+        /// （EnemyHpDeltaBatchAction，Kind 42，走 Control 通道 `Sync.Send`——r48 更正：不是有序动作）发出；
+        /// 接收端在这里一次性应用所有段，**不再逐段拆开**（避免第一段先应用、校验和一边 5/40 一边 6/40，r28 @#54 实测）。
+        /// 注意：Kind 42 不在 `IsValueKind` 白名单（仅 23/39 等），也不进 ActionLog，因此与全量快照（Kind 23）
+        /// 之间没有共享 revision / 因果序号——r47 实证全量快照可覆盖在途的 Δ 批（见 findings r47 §3）。
         /// </summary>
         internal static ExecuteOutcome ApplyHpDeltaBatch(EnemyHpDeltaBatchAction act)
         {

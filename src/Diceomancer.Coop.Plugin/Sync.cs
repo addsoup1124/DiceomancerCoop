@@ -44,16 +44,15 @@ namespace Diceomancer.Coop.Plugin
         }
 
         /// <summary>
-        /// **有序**状态变更：敌人血量设值（EnemyHpSet）与伤害变化量（EnemyHpDelta）改走这里。
+        /// **历史方法（r48 更正：当前没有调用方，勿按旧注释理解现状）**。
         ///
-        /// 2026-12-31（r24/r27 实测）：这两类报文原来走 <see cref="Send"/>（Control，不定序），
-        /// 而逐动作校验和挂在 `ActionLog.Applied` 上才采。于是同一动作号下一端已应用这笔血量、
-        /// 另一端还没应用（或反过来）→ 3~4 血差被报成“状态不一致/分叉”（@#26/#27、@#62/#63）。
-        /// 它们本来就在 `GameActionCodec`/`GameActionExecutor` 里有 Kind 39/40 的编解码与执行分支，
-        /// 只是发送端没走定序。改走 `SubmitAction` 后每个血量变化都有全局 seq：两端按同一顺序
-        /// 先应用、再采校验和；`ApplyHpSet/ApplyHpDelta` 的自回声过滤（FromPeer==自己）保持不变。
-        ///
-        /// 排队被拒（集结期 / ordinal 分配失败等）时退回旧的 Control 通道，宁可乱序也不要丢血量。
+        /// 2026-12-31（r24/r27）曾把敌人血量设值（EnemyHpSet，kind 39）与伤害变化量（EnemyHpDelta，kind 40）
+        /// 改走本方法（`SubmitAction` → ActionLog 定序）。但第 30 轮（r30 @#76-#78）实测：只定序 HP 报文、
+        /// 不定序产生 HP 的出牌结算，会制造新的语义分叉（B 的伤害回传被自回声过滤丢弃、A 的设值插入同一段
+        /// → 差 4 血）→ **HP 设值与伤害变化量已回退到 Control 通道**（见 `EnemySync.EmitHpSet`、
+        /// `DamageEvents` 的 `Sync.Send(...)`；`EnemyHpDeltaBatch` kind 42 同样走 Control）。
+        /// 本方法因此成为死代码；`IsValueKind` 白名单含 23/39、不含 40/42，所以 Control 的 LWW 也不作用于
+        /// kind 40/42。跨类型 HP 因果顺序（kind 23 全量 vs kind 42 增量）目前没有共享 revision，见 findings r47/r48。
         /// </summary>
         internal static bool SendOrdered(object action)
         {

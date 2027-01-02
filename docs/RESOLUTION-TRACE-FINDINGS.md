@@ -1057,7 +1057,7 @@ r44 只按**事件名**聚合，漏掉了 `reason=` 字段里的终态原因。�
   - 座签来自 `EnemySync.Tick` 的 `BattleScope.InBattleSeats()`（**严格**按 `PlayerStateSync` 心跳里的 `InBattle==1 && BattleId==myId` 过滤，**没有** `NodeIndex` 兜底——`NodeIndex` 兜底只在 `SameBattleAs()` 里，那是接收报文时的另一条判断路径）；
   - B 侧心跳的 `InBattle = EnemySync.AnyEnemy ? 1 : 0`、`BattleId = AnyEnemy ? SafeNodeIndex() : -1`（`PlayerStateSync.Capture`）——**`AnyEnemy` 是瞬时快照**；
   - 战斗开始/结束、地图切换、`MapEngage` 瞬间，B 侧 `AnyEnemy` 会短暂为 false，心跳发出 `InBattle=0/BattleId=-1` → A 的 `InBattleSeats()` 少一个座位 → 座签 `(0,1)→(0)`；下一心跳恢复后又 `(0)→(0,1)` → 每次都 `_lastSent=""` 触发全量重发。
-  - 全量重发本身是 `Sync.Send(EnemyStateAction)`（**非定序 Control 通道**），而 HP 增量走 `SendOrdered`（定序）；两者交错时全量可能把在途 delta 覆盖/重复 → 采样时刻两端 HP 不同 → 「状态不一致」。
+- 全量重发本身是 `Sync.Send(EnemyStateAction)`（Control 通道，`IsValueKind(23)=true` 走 LWW）；HP 增量同样走 `Sync.Send`（Control 通道，见 r48 更正）——两者交错时全量可能把在途 delta 覆盖 → 采样时刻两端 HP 不同 → 「状态不一致」。
 - 结论：这是**独立于诊断的同步问题**（心跳 `InBattle` 瞬时抖动 → 座签抖动 → 非定序全量重发与定序增量交错）。r46 未修（按复审要求不并入 UniTask/诊断主线），留待单独同步修复；可能方向：座签去抖/迟滞、或全量重发也走定序/或把「刚离开战斗」的心跳宽限一拍。
 - 注：`r46 final` 与 `r46 counter` 两轮状态不一致 0/0；`r46 gameover` 轮 1 次（@#3，`敌=分场`），仍属该旧账。
 
@@ -1069,28 +1069,7 @@ r44 只按**事件名**聚合，漏掉了 `reason=` 字段里的终态原因。�
 
 ---
 
-# 第十五次诊断（r47，2027-01-02 23:32–23:39）：`_isCountered` 反射定位加固（逐级 BaseType + 回读）；BattleScope 竞态从「假设」变为日志实证
-
-**目的**：按 GPT 对 r46 的复审：① 加固 `_isCountered` 的反射字段定位（逐级 BaseType，不依赖派生类运行时类型）并回读确认；② 更正 findings 中把 `InBattleSeats()` 与 `SameBattleAs()` 混写的描述；③ 同步线（单独分析，不改同步代码）：追踪一笔具体 HP 增量的发送/接收/应用顺序，验证全量快照是否真的覆盖了它。**不改 UniTask 模型、不新增挂点（仍 173 个）、不改同步行为。**
-
-**构建**：最终交付版 `B8A82F624A0480E0AE37EC6C4DB5FC63D66F7F95DB406EF88A987E80166B1228`（940,544 B，173 挂点；安装日志 r47；`counter_at_resolve` 逐级 BaseType + 回读）；Core `FB98BE83…` 未变；**141 tests passed**。
-
-## 1. `_isCountered` 反射定位加固（GPT 复审 §1）
-- r46 的 `card.GetType().GetField("_isCountered", NonPublic|Instance)` 不返回基类 private 字段（若运行时对象是派生类就找不到）。r47 改为 `FindInstanceFieldInHierarchy`：从 `card.GetType()` 逐级 `BaseType`（`DeclaredOnly`）查找，记录声明类型 `declType`；`SetValue(card, true)` 后再 `GetValue` 回读确认 `true`，否则记 `lifecycle_probe_error` 并中止；成功时多打一条 `lifecycle_probe_counter_verify`。
-- 实测（`B8A82F62…`，23:32:18 启动、23:34:40 关闭，A 开探针/B 不开，各 3 胜；归档 `build/incoming/fullauto-0.4.6.36-20270102-2332-r47-counter/`，A 1,117,270 B `9AE57EDE…`、B 1,092,774 B `DD392ECE…`）：
-  - `lifecycle_probe_counter_inject … card=Javelin runtimeType=CardBase declType=CardBase resolve=ec45a4ca note=r47 探针仅置 CardBase._isCountered=true（不调用游戏方法；逐级 BaseType 定位并回读确认）…`
-  - `lifecycle_probe_counter_verify … card=Javelin declType=CardBase _isCountered=true (readback ok)`
-  - `countered_start id=1 card=Javelin enc=5000#1` → `resolver_complete_no_finish id=1 countered=1 scope=#S18` → `frame_closed id=1 terminal=resolver_countered` → `cmd_terminal type=CommandResolveCard reason=completed`
-  - A `unilease` 26/26、B 17/17；状态不一致 0/0、分叉 0/0。
-  - 注：本轮卡牌运行时类型就是 `CardBase`（`runtimeType=CardBase`），所以没有真正走到「派生类」分支；但查找路径已不依赖具体类型，`declType` 字段可核对声明类型。
-
-## 2. 更正 `InBattleSeats()` 与 `SameBattleAs()` 的描述（GPT 复审 §3）
-- r46 findings 写的「`InBattleSeats()` 按心跳 `InBattle==1 && BattleId==myId` 过滤，另加 `NodeIndex==myId` 兜底」是**错的**：`BattleScope.InBattleSeats()`（`BattleScope.cs` 60–70 行）**严格**按 `InBattle==1 && BattleId==myId` 过滤，**没有** `NodeIndex` 兜底；`NodeIndex` 兜底只在 `SameBattleAs()`（接收报文时判断「是不是同场」）里。
-- r47 已改正 r46 findings 与 HANDOFF §35.4 的该句。两条路径的区别：
-  - **座签计算**（`EnemySync.Tick` → `BattleScope.InBattleSeats()`）：严格 `InBattle==1 && BattleId==myId`；心跳一旦 `InBattle=0` 就少一个座位 → 座签抖动 → `_lastSent=""` → 全量重发。
-  - **报文接收**（`EnemySync.ApplyRemote` 等 → `BattleScope.SameBattleAs()`）：`InBattle==1 && BattleId==myId` **或** `NodeIndex==myId` 兜底 → 容错更强。
-
-## 3. BattleScope 竞态：全量快照覆盖在途增量（日志实证，GPT 复审 §3）
+## 3. BattleScope 竞态：全量快照覆盖在途增量（日志实证，GPT 复审 §3；通道口径经 r48 更正）
 r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 10/60）的完整时间线（A=房主、B=客机）：
 
 | 时刻（A 日志 / B 日志） | 事件 |
@@ -1101,12 +1080,13 @@ r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 1
 | A 23:00:50.338 | A 才收到 B 的 Δ3 并应用：`hp_event_received kind=deltaBatch from=1 … Applied`，A 本地变 7/60（10−3） |
 | A 23:00:50.721 | A 报 `状态不一致 @#8`：本地 7/60（已应用 B 的 Δ3）vs 对方 10/60（B 被 A 的旧全量覆盖后停在 10/60） |
 
-- **结论**：全量快照走 `Sync.Send(EnemyStateAction)`（**非定序 Control** 通道，`IsValueKind(23)=true` 走 LWW），而 HP 增量走 `SubmitAction` 的**定序**通道（kind 40/42）。全量快照**确实覆盖**了在途的增量——这不是假设，是 r45 日志里时间戳与段血值的直接对应。
+- **结论（r48 更正通道口径）**：全量快照（`EnemyStateAction`，kind 23）走 `Sync.Send` → `CoopRuntime.SubmitStateChange` → **Control 通道**（不进 ActionLog、不占全局 seq）；`IsValueKind(23)=true` → 走 `ControlOrder` LWW。**HP 增量（`EnemyHpDeltaBatchAction`，kind 42）同样走 `Sync.Send` → Control 通道**（`DamageEvents.cs` 第 213–215 行明确注释「仍走 Control 通道」；`Sync.SendOrdered` 当前**没有任何调用方**）；`EnemyHpSet`（kind 39）也走 `Sync.Send`（`EnemySync.EmitHpSet` 第 2132 行）。`IsValueKind` 白名单含 23/39、**不含 40/42**，所以 kind 42 连 LWW 判定都不经过。
+- 即：两条 HP 路径都在 Control 通道，**kind 23 全量 与 kind 42 增量之间没有共享的因果序号 / revision 屏障**。快照在主机先发出，不代表它在客机先于客机自己的伤害结果生效——抵达顺序完全可能反过来。全量快照**确实覆盖**了在途的增量（r45 日志时间戳与段血值直接对应）。
 - **两道闸门为什么没拦住**（GPT 点名）：
-  - `CmdBusy()` 在 A 发全量的那一刻**必然为 false**（`EnemySync.Tick` 第 1251 行 `if (CmdBusy() || CommandSync.ApplyingRemote) return;`——若为 true 根本不会发出全量）；A 的 23:00:50.321 周期日志也写着 `命令忙=0 在途=0`。B 的 `CommandTriggeredRelic` 已在 B 侧执行完，但它的 Δ3 还在网络上，A 的 `CmdBusy()` 只看本地命令队列，看不到在途远端有序动作；
-  - `CommandSync.ApplyingRemote` 只在应用**命令/出牌/意图/镜像**时置位（`CastSync`、`CommandMirror`、`CommandSync`、`IntentionSync`、`RequestCast`、`TurnGate`），**HP 增量（kind 40/42）的应用不经过它**——所以它也不覆盖「在途 HP 增量」。
+  - `CmdBusy()` 在 A 发全量的那一刻**必然为 false**（`EnemySync.Tick` 第 1251 行 `if (CmdBusy() || CommandSync.ApplyingRemote) return;`——若为 true 根本不会发出全量）；A 的 23:00:50.321 周期日志也写着 `命令忙=0 在途=0`。B 的 `CommandTriggeredRelic` 已在 B 侧执行完，但它的 Δ3 还在网络上，A 的 `CmdBusy()` 只看本地命令队列，看不到在途远端 Control 消息。
+  - `CommandSync.ApplyingRemote` 只在应用**命令/出牌/意图/镜像**时置位（`CastSync`、`CommandMirror`、`CommandSync`、`IntentionSync`、`RequestCast`、`TurnGate`），**HP 增量（kind 42）的应用不经过它**——所以它也不覆盖「在途 HP 增量」。
   - 即：**没有机制**知道「网络上还有一笔我该先收到的 HP 增量」，全量快照就发出去了。
-- **修法方向（r47 未改同步，留待单独分支）**：不能简单把 `EnemyStateAction` 全改定序（它还要承担新加入同场玩家的状态补齐）；候选：给全量快照带「已应用到的最新增量序号」，接收端丢弃比它旧的增量/或在全量落地时把在途增量按序重放；或让 `EnemySync.Tick` 在「刚有未确认的远端 HP 动作」时延后一轮发全量；或全量走定序但保留其 LWW 语义。需要单开同步分支做。
+- **修法方向（r47/r48 未改同步，留待单独分支）**：不应只围绕 `CmdBusy()` 加等待条件（最多降低概率，不能保证消息已到达/应用）。倾向「遭遇内共享 HP revision」：每次 HP 设值或增量变更关联明确 revision，全量快照携带它所包含的 revision，接收端以 revision 判断快照与增量的先后、必要时重放快照之后的增量。revision 由谁分配、客户端增量如何进入权威序列，需结合现有 Control 通道与主机转发机制设计；**不建议直接把全量消息统一进 ActionLog**（之前已验证只定序 HP、不定序产生 HP 的根操作会引入新的语义问题）。
 
 ## 4. 最终版回归（`B8A82F62…`，23:36:49 启动、23:39:22 关闭，约 2.5 分钟，两端探针均未开）
 归档 `build/incoming/fullauto-0.4.6.36-20270102-2336-r47-final/`（A-host 1,066,932 B `F263A414…`；B-client 1,350,993 B `B8C3DE94…`）：
@@ -1117,3 +1097,43 @@ r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 1
 - BattleScope 竞态**未修**（r47 未改同步代码）；以上为日志实证的因果链，修法待单独同步分支。
 - 反制/Running-at-cleanup 仍为探针注入的受控样本；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。
+
+---
+
+# 第十六次诊断（r48，2027-01-03 00:xx）：更正 HP 通道口径（两条路径都在 Control 通道）；`Sync.SendOrdered`/`ApplyHpDeltaBatch` 注释对齐实现；探针 inject 事件移到回读验证之后；README/REVIEW-BRIEF 文档同步
+
+**目的**：按 GPT 对 r47 的复审：① 更正 findings/HANDOFF/REVIEW-BRIEF 中「HP 增量走 SubmitAction 定序通道（kind 40/42）」的错误口径——实际 `DamageEvents` 的 kind 42 与 `EnemySync.EmitHpSet` 的 kind 39 都调用 `Sync.Send` → Control，`Sync.SendOrdered` 无调用方；② 修正 `Sync.SendOrdered()` 与 `ApplyHpDeltaBatch()` 的过期注释；③ 把 `lifecycle_probe_counter_inject` 移到回读验证成功之后；④ 同步 README 的 79 tests → 141 与 REVIEW-BRIEF 标题日期。**不改 UniTask 模型、不新增挂点（仍 173 个）、不改同步行为。**
+
+**构建**：最终交付版 `498923EEDAD1139E73E989E34A1DA5BCEB660F8ACB784347B0697E47CDC1509C`（940,544 B，173 挂点；安装日志 r48）；Core `FB98BE83…` 未变；**141 tests passed**。
+
+## 1. 更正 HP 通道口径（GPT 复审 §1，关键）
+逐行核对当前源码：
+- `DamageEvents.cs` 第 213–215 行：`// 仍走 Control 通道（第 30 轮回退有序 HP…）` → `bool hpSent = Sync.Send(new EnemyHpDeltaBatchAction { … })`（**不是** `SendOrdered`）；注释 211 行也写「仍走 Control 通道，未改行为」。
+- `EnemySync.cs` 第 2123–2132 行（`EmitHpSet`）：`// 2026-12-31 第 30 轮回退：HP 设值不再走有序动作` → `Sync.Send(new EnemyHpSetAction { … })`。
+- `Sync.cs`：`SendOrdered` 全仓**没有任何调用方**（只剩定义，死代码）；`Sync.Send` → `CoopRuntime.SubmitStateChange` → `ExecuteControl` + `Session.Broadcast(NetMsg.Control)`，不进 ActionLog、不占全局 seq。
+- `CoopRuntime.IsValueKind()`：白名单 `23,24,26,28,31,32,33,39`——含 kind 23（EnemyState）与 39（EnemyHpSet），**不含 40/42**。所以 kind 42 增量不仅不走 SubmitAction，也不经过 `ControlOrder` 的 LWW 判定。
+- **结论**：`EnemyStateAction` 全量快照（kind 23）与 `EnemyHpDeltaBatchAction` 增量（kind 42）都在 Control 通道，两者之间**没有共享的 HP 修订号 / 因果序号**。r47 的覆盖现象（r45 @#8 时间线）不因此被推翻，反而更准确：快照在主机先发出，不代表它在客机先于客机自己的伤害结果生效——抵达顺序可能反过来。
+- **修法方向**：不应只围绕 `CmdBusy()` 加等待条件（最多降低概率，不能保证消息已到达/应用）。倾向「遭遇内共享 HP revision」：每次 HP 设值或增量变更关联明确 revision，全量快照携带它所包含的 revision，接收端以 revision 判断快照与增量的先后、必要时重放快照之后的增量。revision 由谁分配、客户端增量如何进入权威序列，需结合现有 Control 通道与主机转发机制设计；**不建议直接把全量消息统一进 ActionLog**（只定序 HP、不定序产生 HP 的根操作会引入新的语义问题）。r48 未改同步，留待单独同步分支。
+
+## 2. 代码注释对齐实现（GPT 复审 §1）
+- `Sync.cs` 的 `SendOrdered()` XML 注释重写：标明「历史方法（当前没有调用方，勿按旧注释理解现状）」，说明第 30 轮回退到 Control、kind 42 同样走 Control、`IsValueKind` 含 23/39 不含 40/42、跨类型 HP 因果顺序无共享 revision。
+- `EnemySync.cs` 的 `ApplyHpDeltaBatch()` 注释改为「一条原子消息（Kind 42，走 Control 通道 `Sync.Send`——不是有序动作）」，并注明它不在 `IsValueKind` 白名单、不进 ActionLog、与 kind 23 之间无共享 revision。
+- 仅改注释，未改任何同步逻辑（`git diff` 中 `Sync.cs`/`EnemySync.cs` 只有注释行变化）。
+
+## 3. 探针事件时序（GPT 复审 §2）
+- `ResolutionTrace.LifecycleProbe.cs`：`lifecycle_probe_counter_inject` 从 `SetValue` 之前移到 `GetValue` 回读确认 `true` **之后**（与 `lifecycle_probe_counter_verify` 相邻）；写入失败时只出现 `lifecycle_probe_error`，不再先 inject 后 error。本轮成功样本行为不变（两行顺序变为 inject → verify，仍相邻）。
+
+## 4. 文档同步（GPT 复审 §5）
+- `README.md` 目录说明：`tests/ Core 单元测试（控制台，79 tests）` → **141 tests**。
+- `docs/REVIEW-BRIEF.md` 标题：`（2026-12-31 快照）` → `（2027-01-03 快照，r48）`；正文「HP 增量走 Control」口径与 findings 对齐（若原文有「有序」表述一并更正）。
+- findings 第十五次诊断 §3 与 HANDOFF §36 的通道口径已按 §1 重写（见 r47 段内「r48 更正通道口径」）。
+
+## 5. 最终回归（`498923EE…`，940,544 B）
+- **反制探针复跑**（23:56:38 启动、23:58:18 关闭，A 开探针/B 不开，各 2 胜；归档 `build/incoming/fullauto-0.4.6.36-20270103-2356-r48-counter/`，A 686,453 B `4E1AB1A9…`、B 746,212 B `4D5F9485…`）：`lifecycle_probe_counter_inject`（已在回读之后）→ `lifecycle_probe_counter_verify`（同一毫秒相邻）→ `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered`；A `unilease` 20/20、B 16/16；状态不一致 0/0、分叉 0/0。
+- **探针全关回归**（23:58:40 启动、00:01:15 关闭，约 2.6 分钟，两端探针均未开；归档 `build/incoming/fullauto-0.4.6.36-20270103-2358-r48-final/`，A 1,104,775 B `7143A67C…`、B 1,113,010 B `F4D0EB12…`）：安装日志 `ResolutionTrace r48`、173 挂点、**0 条 probe 事件**；A/B 各 3 胜；`unilease` A **31/31**、B **19/19** 全 `unilease_terminal:completed`；choose_session 9/9 与 8/8；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。
+
+## 6. 未覆盖 / 限制（如实）
+- r48 只改注释与文档、移动一条探针日志顺序；**未修同步**（HP revision 方案待单独同步分支）。
+- 反制/Running-at-cleanup 仍为探针注入；BattleScope 竞态未修；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。
+
