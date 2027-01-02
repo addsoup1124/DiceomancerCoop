@@ -1341,3 +1341,37 @@ r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 1
 - v6 仍为设计稿（可进入 `sync/hp-revision` 最小实现）；§11 为实现期验证项/验收门槛；§12 测试计划以 Core 状态机测试优先；下一步：新开 `sync/hp-revision` 从 Core 状态机测试做起。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。
 
+
+---
+
+# 第二十三次记录（r55，2027-01-03）：HP revision 协议设计稿 v7（过期 HpReject 防回退、TerminatePending 统一封装、WinConfirm 权威胜利终态）+ 独立分支 `sync/hp-revision` 第一阶段：Core 状态机与第一批测试（只 Core，不接 Unity/Harmony）
+
+**范围**：r55 两件事——① 按 GPT 对 v6 的复审把 `docs/HP-REVISION-PROTOCOL-DESIGN.md` 从 v6 修订为 **v7**，并清理 v6 三处文档重复；② 新开独立同步分支 **`sync/hp-revision`**（从 main `38fec94` 切出），**第一阶段只做 Core 状态机与测试**，不接 Unity/Harmony、不合并 main。
+
+## 1. v7 三条协议边界（GPT r55 复审）
+1. **过期 `HpReject` 不得覆盖较新的权威状态**（§6.3）：`reject.CurrentRev > appliedRev` → 才用 `AuthSections` 更新并推进 `appliedRev`；`==` → 只核对一致性（不一致 → `HpSnapshotRequest`）；`<` → 只终结对应 OpId、移除 Pending，**不覆盖 `authHp`、不回退 `appliedRev`**，然后重放剩余 Pending。Core 单测覆盖较新 Commit 与较旧 Reject 交错。
+2. **`TerminatePending(opId, authorityUpdate)` 统一封装**（§6.2/§6.3/§6.6/§6.5）：删除 Pending + 更新权威状态 + `TryReleaseDeath(enemyId)` 是同一个操作；**包括 §6.2 的重复/旧 HpCommit 自回声确认分支**（清理 Pending 后也必须 `TryReleaseDeath`）；所有减少 Pending 的路径都走它。`deathReleased=true` 仍只由第二层 `CommandEnemyDeath` 构造 prefix 原子置位。
+3. **`WinConfirm` 为权威胜利终态确认**（§4.7/§6.5 规则 7）：生成时固定 `EncounterEpoch` + `RequiredRosterRevision` 并确认该版本权威集合满足胜利；**进入终态后不再允许普通操作增加参与胜负判定的敌人**（若游戏允许则必须撤销旧确认重新生成）；客户端要求：匹配 epoch 的 WinConfirm、**完整应用对应权威集合版本**（`appliedRosterRev >= RequiredRosterRevision`，不是只收到更大的数字）、全部权威死亡敌人 `deathCompleted`、无可能改变胜负的未终结 Pending。
+4. `deathCompleted`：`RemoveAllAbilities` postfix **不得无条件置位**——须确认属于对应 `(EncounterEpoch, EnemyId)` 的死亡链且 `EnemyPerish`/`DeathLogic`/必要同步副作用已执行；异步 override 以实际完成点为准。
+5. 清理 v6 三处文档重复（§4.4 旧副本、§11 旧清单、§12 旧测试计划）；补上缺失的 `## 5.` 标题；主机 HP 写入源全部经过入口（难度缩放、人数变化重算、直接写段值、`SuppressHpEvents` 写血段）；验收分两层（Core 层 / 游戏集成层）。
+
+## 2. `sync/hp-revision` 第一阶段：Core 状态机（只 Core）
+- 新增 `src/Diceomancer.Coop.Core/HpRevisionStateMachine.cs`（纯逻辑、无 Unity/BepInEx 依赖）：
+  - `HpRevisionHost`：每怪 `hostNextRev`、`authHp`、`DeathCommitted` 终态、`EnemyRosterRevision`、`WinConfirm`；`HandleClientOp`（epoch/incarnation/死亡终态/baseRev 规则）；`HostLocalSet`/`HostInternalHpUpdate`（终态后正数写入在入口阻止）；`IssueWinConfirm`/`TryAddRosterParticipant`/`InvalidateWinConfirm`。
+  - `HpRevisionEndpoint`：两层状态（Authoritative State + Pending 重放）、`ReceiveCommit`（乱序 commitBuffer）、`ReceiveReject`（过期 Reject 三分支）、`ReceiveSnapshot`（HpRev 门控 + 水位线清理）、`TerminatePending`、`TryReleaseDeath`、`TryEnterCommandEnemyDeath`（第二层一次性放行）、`CompleteDeath`（死亡链上下文校验）、`CanReleaseWin`（四条 WinConfirm 条件）。
+  - DTO：`ClientHpOp`/`HpCommit`/`HpReject`/`HpSnapshot`/`WinConfirm`/`HpOpId`/`HpOpKind`/`HpRejectReason`/`DeathChainContext`。
+- **测试**：`tests/Program.cs` 新增 6 组（73 条断言），`dotnet run ... -c Release` → **214 passed, 0 failed**（原 141 + 73）：
+  1. 全段归零 → B 的在途 Set 7 → `TargetAlreadyDead` → Pending 清空 → 死亡放行；
+  2. 主机自身 TakeDamage → 正式 DeathCommitted → 本地死亡放行（含终态后主机写入源全部在入口阻止）；
+  3. Pending 经 Commit / Reject / 快照水位线清理后都能重评估死亡（另含重复/旧 HpCommit 自回声确认分支）；
+  4. `deathReleased`、`deathCompleted` 在 epoch 内只发生一次（+ 完成点前置条件校验、换 epoch 重置）；
+  5. `WinConfirm` 的 `RequiredRosterRevision` 屏障及胜利终态（含「只收到更大数字不算」「必须完整应用」「pending 阻断」）；
+  6. 较新 Commit 与较旧 Reject 交错时权威 HP 不回退（`>`/`==`/`<` 三分支）。
+- 分支提交：**`f78c2db112164720aa3de4097549fd4fcea860b5`**（`feat(sync): HP revision Core state machine + first-batch tests (sync/hp-revision stage 1: Core only, no Unity/Harmony)`），已推 `origin/sync/hp-revision`；**未合并 main**。
+
+## 3. 未改 / 限制
+- **main 源码 0 改动**：挂点仍 173、二进制仍 r48 `498923EEDAD1139E73E989E34A1DA5BCEB660F8ACB784347B0697E47CDC1509C`（940,544 B）、zip 仍 r31；main 仍 141 tests passed（分支 214）。
+- 诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）未动。
+- 第一阶段严格只做 Core 状态机与测试：**不接 Unity/Harmony、不改同步行为、不合并 main**；`sync/hp-revision` 分支只有 Core 新文件 + `tests/Program.cs` 新测试。
+- 仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup。
+

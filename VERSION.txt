@@ -1,4 +1,4 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 54 docs + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 55 docs + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch + sync/hp-revision Core branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
@@ -9,6 +9,15 @@ LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 141/141 tests pass.
+- Round 55 docs + sync/hp-revision Core branch (main code unchanged; binary remains 498923EE, 940,544 B, 173 hooks; main 141 tests, branch 214):
+  HP-REVISION-PROTOCOL-DESIGN.md v7: stale HpReject cannot overwrite newer authority (> updates, == checks,
+  < only terminates OpId/removes pending, no authHp rollback); TerminatePending(opId, authorityUpdate) unified
+  wrapper (delete pending + authority update + TryReleaseDeath; includes duplicate/old HpCommit self-echo);
+  WinConfirm authoritative victory terminal (pins EncounterEpoch + RequiredRosterRevision; no new participants
+  after terminal; client needs matching-epoch WinConfirm + appliedRosterRev >= required + deathCompleted + no
+  pending); deathCompleted postfix must not set unconditionally; cleaned 3 duplicate v6 blocks.
+  New branch sync/hp-revision (commit f78c2db): Core state machine src/Diceomancer.Coop.Core/HpRevisionStateMachine.cs
+  + 6 groups / 73 new assertions -> 214 passed, 0 failed. Core only; no Unity/Harmony; not merged to main.
 - Round 54 docs only (no code change; binary remains 498923EE, 940,544 B, 173 hooks):
   HP-REVISION-PROTOCOL-DESIGN.md v6: host local death chain also obeys DeathCommitted (blocked until host
   commits HpCommit{DeathCommitted=1}, then TryReleaseDeath; host positive Set/internal writes blocked at entry after
