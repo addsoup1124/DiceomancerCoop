@@ -101,6 +101,10 @@ namespace Diceomancer.Coop.Tests
                 TestUniTaskDebtLateDuplicateCompletionDoesNotGoNegative();
                 TestUniTaskDebtPruneClearsStaleAfterFallbackClose();
                 TestUniTaskDebtClearAfterBatch();
+                TestUniTaskDebtLiveDropRebaseThenNewBatch();
+                TestUniTaskDebtLiveDropWithoutPruneRebases();
+                TestUniTaskDebtExcessDebtFailsClosed();
+                TestUniTaskDebtStrictEqualityOnly();
             }
             catch (Exception ex)
             {
@@ -697,10 +701,80 @@ namespace Diceomancer.Coop.Tests
         {
             var m = new UniTaskLeaseDebtModel();
             Check(!m.NoteCompletion(typeof(FakeSmA), 2), "debt: 2 live, 1 debt");
-            Check(m.Prune(_ => 1) == 0, "debt: prune keeps debt while live > 0");
+            Check(m.Prune(_ => 2) == 0, "debt: prune keeps debt while live matches snapshot");
             Check(m.Prune(_ => 0) == 1, "debt: prune clears debt once live == 0 (fallback close)");
             Check(!m.NoteCompletion(typeof(FakeSmA), 2), "debt: after prune, new batch starts at debt 0");
             Check(m.DebtOf(typeof(FakeSmA)) == 1, "debt: new batch 1st completion -> debt 1/2");
+        }
+
+        // ── r43（GPT 复审 P0）：存活数变化时旧欠账不得继承；超额欠账 fail-closed ──────────────
+        private static void TestUniTaskDebtLiveDropRebaseThenNewBatch()
+        {
+            var m = new UniTaskLeaseDebtModel();
+            bool changed, anomaly;
+            var t = typeof(FakeSmA);
+            // 2 个 Lease：A 完成 → 欠账 1（存活 2）
+            Check(!m.NoteCompletion(t, 2, out changed, out anomaly) && !changed && !anomaly, "debt43: 2 live, 1st completion -> debt 1, no rebase");
+            Check(m.DebtOf(t) == 1 && m.LiveAtLastNoteOf(t) == 2, "debt43: debt 1 with live snapshot 2");
+            // B 被外部关闭（Scope teardown / NoteUniLeaseEnd）→ 只剩 1 个；Prune 发现存活数 != 快照 → 清账
+            Check(m.Prune(_ => 1) == 1, "debt43: prune clears debt when live dropped 2->1 (snapshot mismatch)");
+            Check(m.DebtOf(t) == 0 && m.LiveAtLastNoteOf(t) == 0, "debt43: old debt gone after prune");
+            // 新批次：1 个 Lease 完成即可关（不会继承旧欠账）
+            Check(m.NoteCompletion(t, 1, out changed, out anomaly) && !changed && !anomaly, "debt43: new batch single lease closes cleanly");
+        }
+
+        private static void TestUniTaskDebtLiveDropWithoutPruneRebases()
+        {
+            var m = new UniTaskLeaseDebtModel();
+            bool changed, anomaly;
+            var t = typeof(FakeSmA);
+            Check(!m.NoteCompletion(t, 2, out changed, out anomaly), "debt43: 2 live, 1st completion no close");
+            // 没调 Prune，存活数已变 1：下一次完成通知必须清账重来，不计入新欠账、不关 Lease
+            Check(!m.NoteCompletion(t, 1, out changed, out anomaly), "debt43: completion after live drop 2->1 must not close");
+            Check(changed && !anomaly, "debt43: live drop detected -> rebase (not anomaly)");
+            Check(m.DebtOf(t) == 0 && m.RebaseCount == 1, "debt43: rebase clears debt and counts once");
+            // 清账后，剩下的单个存活 Lease 自己的终态到达时才算第 1 次 → 1 == 1 关闭（不继承旧欠账）
+            Check(m.NoteCompletion(t, 1, out changed, out anomaly) && !changed && !anomaly, "debt43: after rebase, next completion (single live lease) closes");
+            m.Clear(t);
+            Check(m.DebtTypeCount == 0, "debt43: cleared after closing");
+        }
+
+        private static void TestUniTaskDebtExcessDebtFailsClosed()
+        {
+            var m = new UniTaskLeaseDebtModel();
+            bool changed, anomaly;
+            var t = typeof(FakeSmA);
+            // 5 个 Lease，累计 4 次完成（欠账 4，快照 5），未批量收尾
+            Check(!m.NoteCompletion(t, 5, out changed, out anomaly), "debt43: 5 live -> debt 1");
+            Check(!m.NoteCompletion(t, 5, out changed, out anomaly), "debt43: 5 live -> debt 2");
+            Check(!m.NoteCompletion(t, 5, out changed, out anomaly), "debt43: 5 live -> debt 3");
+            Check(!m.NoteCompletion(t, 5, out changed, out anomaly), "debt43: 5 live -> debt 4");
+            Check(m.DebtOf(t) == 4, "debt43: debt is 4 with snapshot 5");
+            // 存活数骤降到 2（外部兜底关闭），下一次完成通知：欠账 4 > 存活 2 → 不得批量关闭，记异常 fail-closed
+            Check(!m.NoteCompletion(t, 2, out changed, out anomaly), "debt43: excess debt (4 > live 2) must NOT batch-close");
+            Check(anomaly && !changed, "debt43: excess debt flagged anomaly (fail-closed)");
+            Check(m.AnomalyCount == 1 && m.DebtOf(t) == 0, "debt43: anomaly counted, debt cleared");
+            // fail-closed 之后新批次按正常规则走：2 个存活，第 1 次不关、第 2 次严格 == 关闭
+            Check(!m.NoteCompletion(t, 2, out changed, out anomaly), "debt43: after anomaly reset, 2 live -> debt 1 (no close)");
+            Check(m.NoteCompletion(t, 2, out changed, out anomaly), "debt43: after anomaly reset, 2nd completion closes");
+        }
+
+        private static void TestUniTaskDebtStrictEqualityOnly()
+        {
+            // 构造「欠账 > 存活数」但快照未变：第 3 次通知在 2 个存活时不会发生；
+            // 用 3 个存活先记 2 次，再让存活变 2 → 第 3 次通知是 live=2，debt=2+1=3 > 2 → 必须 fail-closed。
+            var m = new UniTaskLeaseDebtModel();
+            bool changed, anomaly;
+            var t = typeof(FakeSmA);
+            Check(!m.NoteCompletion(t, 3, out changed, out anomaly), "debt43: 3 live -> debt 1");
+            Check(!m.NoteCompletion(t, 3, out changed, out anomaly), "debt43: 3 live -> debt 2");
+            Check(m.DebtOf(t) == 2, "debt43: debt is 2 with snapshot 3");
+            // 存活 3 -> 2，快照不同 → 清账重来，不关
+            Check(!m.NoteCompletion(t, 2, out changed, out anomaly), "debt43: live 3->2 completion must not close");
+            Check(changed && !anomaly, "debt43: live change detected (rebase), not excess");
+            // 新批次：2 个存活，第 1 次 → 1；第 2 次 → 严格 == 2 关闭
+            Check(!m.NoteCompletion(t, 2, out changed, out anomaly), "debt43: new batch 2 live -> debt 1");
+            Check(m.NoteCompletion(t, 2, out changed, out anomaly), "debt43: new batch 2nd completion closes (strict ==)");
         }
 
         private static void TestUniTaskDebtClearAfterBatch()

@@ -863,8 +863,9 @@ namespace Diceomancer.Coop.Plugin
         }
 
         /// <summary>r41：AsyncUniTaskMethodBuilder.SetResult/SetException 前缀 —— 按状态机类型记完成欠账；
-        /// 欠账 == 存活数时批量收尾（同类型多 Lease 时无法判实例，不猜）。
-        /// r42：欠账逻辑在 <see cref="UniTaskLeaseDebtModel"/>；调用方已用「最内层状态机帧」证明该终态属于该类型。</summary>
+        /// 欠账 == 存活数（r43 严格相等）时批量收尾（同类型多 Lease 时无法判实例，不猜）。
+        /// r42：欠账逻辑在 <see cref="UniTaskLeaseDebtModel"/>；调用方已用「最内层状态机帧」证明该终态属于该类型。
+        /// r43：存活数在批量收尾前变化 → 保守清账重来（unilease_debt_rebase）；欠账超过存活数 → fail-closed（unilease_debt_anomaly）。</summary>
         internal static void OnUniTaskCompleted(Type smType, string why, string via = "innermost_sm")
         {
             if (!_enabled || smType == null) return;
@@ -872,11 +873,27 @@ namespace Diceomancer.Coop.Plugin
             {
                 int live = UniLiveCountOf(smType);
                 if (live <= 0) return;
-                bool closeAll = _uniDebtModel.NoteCompletion(smType, live);
+                bool liveChanged, anomaly;
+                bool closeAll = _uniDebtModel.NoteCompletion(smType, live, out liveChanged, out anomaly);
                 int debt = _uniDebtModel.DebtOf(smType);
                 Emit("unilease_completion", -1, -1,
                     "sm=" + smType.Name + " why=" + why + " via=" + via + " liveSameType=" + live + " completionDebt=" + debt +
+                    (liveChanged ? " liveChanged=1(清账重来)" : "") + (anomaly ? " ANOMALY=1(fail-closed)" : "") +
                     (live > 1 ? " (同类型多 Lease，无法判定实例；欠账满额才批量收尾)" : ""));
+                if (anomaly)
+                {
+                    Emit("unilease_debt_anomaly", -1, -1,
+                        "sm=" + smType.Name + " why=" + why + " liveSameType=" + live +
+                        " note=r43 欠账超过存活数 → 不得批量关闭（fail-closed，已清该类型欠账）" +
+                        " anomaliesTotal=" + _uniDebtModel.AnomalyCount);
+                }
+                if (liveChanged)
+                {
+                    Emit("unilease_debt_rebase", -1, -1,
+                        "sm=" + smType.Name + " why=" + why + " liveSameType=" + live +
+                        " note=r43 存活数与累计时快照不同 → 清空该类型旧欠账、重新计数；本次通知不计入" +
+                        " rebasesTotal=" + _uniDebtModel.RebaseCount);
+                }
                 if (!closeAll) return;
                 // 全部完成：批量关闭该类型所有存活 Lease
                 var copy = new List<UniLease>();
@@ -1726,6 +1743,7 @@ namespace Diceomancer.Coop.Plugin
                    " uniLeases=" + _uniLeases.Count + " uniBegin=" + _uniLeaseBeginCount + " uniEnd=" + _uniLeaseEndCount +
                    " uniAmbiguous=" + _uniLeaseAmbiguous + " uniPeak=" + _uniPeakOverall + " uniOverlapEvents=" + _uniOverlapEvents +
                    " uniDebtTypes=" + _uniDebtModel.DebtTypeCount +
+                   " uniDebtAnomalies=" + _uniDebtModel.AnomalyCount + " uniDebtRebases=" + _uniDebtModel.RebaseCount +
                    " uniTermIgnored=" + _uniTermIgnored + " uniTermHazard=" + _uniTermHazard + " uniTermFallback=" + _uniTermFallback +
                    " chooseSession=" + (_chooseSessionActive ? "#C" + _chooseSessionId : "-") +
                    " baselineStack=" + _baselineStack.Count + " writers=" + _writers.Count + " hpScopes=" + _hpEventScope.Count +

@@ -574,7 +574,7 @@ namespace Diceomancer.Coop.Plugin
                 if (winM != null) { harmony.Patch(winM, prefix: new HarmonyMethod(hook(nameof(WinPrefix)))); patched++; }
 
                 _enabled = patched > 0;
-                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r42 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "，UniTask调用点=" + uniPatched + "，UniTask终态=" + uniTerminalPatched + "，chooseSession=" + choosePatched + "）" + (uniErr.Length > 0 ? " uniErr=" + uniErr : "") + (uniTerminalErr.Length > 0 ? " uniTerminalErr=" + uniTerminalErr : "") + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
+                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r43 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；…（r43：+UniTask 自测入口 DICE_COOP_UNITASK_PROBE=1）asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "，UniTask调用点=" + uniPatched + "，UniTask终态=" + uniTerminalPatched + "，chooseSession=" + choosePatched + "）" + (uniErr.Length > 0 ? " uniErr=" + uniErr : "") + (uniTerminalErr.Length > 0 ? " uniTerminalErr=" + uniTerminalErr : "") + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
             }
             catch (Exception ex)
             {
@@ -588,6 +588,7 @@ namespace Diceomancer.Coop.Plugin
         internal static void Tick()
         {
             if (!_enabled) return;
+            try { TickUniTaskProbe(); } catch { }
             double now = CoopClock.Seconds;
             // r38：每 5 秒输出一次诊断映射/对象持有量（cmdRegs、墓碑、活动帧、Trigger 栈、writer、Scope 等），便于长跑观察是否有界。
             if (now >= _nextMapStats)

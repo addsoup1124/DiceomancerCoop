@@ -1,14 +1,23 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 42 + diagnostic ResolutionTrace + sync fix on branch; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 43 + diagnostic ResolutionTrace + UniTask self-test probe + sync fix on branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   b3061972bf23d3dbdd59caa8b878a6569e7540d5f7cdcba70e2d75209cfada60
+DiceomancerCoop.dll   96c0878e63ac98c50dbcf8e7c92c7d99a557fe6e3f94b7f0c9f1dc507c227bf5
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
-Verification: compile OK (0 errors); 99/99 tests pass.
+Verification: compile OK (0 errors); 127/127 tests pass.
+- Round 43 diagnostic build (96C0878E, 933,888 B, 173 hooks, not packaged in the full zip):
+  ResolutionTrace r43 —
+  Debt model: strict == only; each entry records LiveAtLastNote; live-count change clears the type debt and
+  restarts (unilease_debt_rebase); debt > live fails closed without closing leases (unilease_debt_anomaly);
+  Prune also clears when live != snapshot. +28 assertions, 127 passed.
+  Self-test probe (DICE_COOP_UNITASK_PROBE=1, default off, no sync behavior change): same-type two-lease
+  concurrency (debt 1/2 then 2/2, batch_all_done), synthetic SetException (why=unilease_terminal:exception, await
+  still throws), real Damage.AdjustDamage/DealDamage SetException via null args. Final build: A 53/53, B 52/52
+  unilease terminal:completed; probe off -> 0 probe events.
 - Round 42 diagnostic build (B3061972, 925,184 B, 173 hooks, not packaged in the full zip):
   ResolutionTrace r42 —
   Terminal attribution via innermost async state-machine frame: OnUniTaskBuilderTerminal now walks the stack and takes

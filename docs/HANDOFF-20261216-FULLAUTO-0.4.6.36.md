@@ -6,13 +6,14 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **925,184 B / SHA256 `B3061972BF23D3DBDD59CAA8B878A6569E7540D5F7CDCBA70E2D75209CFADA60`**（第 42 轮**诊断构建**，2027-01-02 21:29:42–21:34:20 双开跑过、已关闭归档；见 §31；含默认关闭的 `ResolutionTrace` 只读诊断 r42；同步修复与 r41 相同，已单独拆到 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`；**99 tests passed**）
-  - r42 按 GPT 对 r41 的复审：**终态归属从 token 子串搜索改为「最内层 async 状态机帧」**（`OnUniTaskBuilderTerminal`：调用栈最内层 `IAsyncStateMachine` 声明类型 == 存活 Lease 的 SmType 才算完成；最内层不是被跟踪类型 → 忽略并计 `uniTermIgnored`/`uniTermHazard`；无状态机帧才退回 token 搜索并记 `uniTermFallback`）；`unilease_completion` 多带 `via=innermost_sm|token_fallback`；**完成欠账模型抽成 `UniTaskLeaseDebt.cs` 纯类 + 6 个单测方法（20 断言，79→99）**，`Prune` 防陈旧欠账；**EnemySync 同步修复拆出独立分支** `origin/sync/enemysync-scaling-fix` @ `b8799ae` + `docs/SYNC-FIX-REVIEW.md`（`SuppressHpEvents` 为计数式，7 处 try/finally 配对）。**173 个挂点，未新增**。
-  - r42 实测（最终 `B3061972…`，约 4.6 分钟，A/B 各 5 胜）：A `scope_begin=148 / close_ready=144`、B `185 / 181`；`unilease_begin/end` A **89/89**、B **73/73**，全部 `why=unilease_terminal:completed`、`via=innermost_sm`（`uniTermFallback=0`）；`unilease_completion`：DealDamage A59/B37、AdjustDamage A30/B36；`uniTermIgnored` A 2 / B 0，`uniTermHazard=0`，`uniTermFallback=0`；`uniPeak=1、uniOverlapEvents=0、uniDebtTypes=0`；choose_session 10/10、11/11 全 `submit_completed:completed`；`hp_writer_open` origin A `uniTask:Damage 42 / asyncVoid 11`、B `52 / 12`；**`unscoped_shared_write` 两端 0**；A 状态不一致 1 / 分叉 0（@#57 `同场座位变化(0,1)→重发敌人全量`，r28–r31 BattleScope 旧账，非 r42 引入）。归档 `build/incoming/fullauto-0.4.6.36-20270102-2129-r42-final/`（A 2,319,919 B `1FF12D33…`、B 2,642,195 B `F39EC0E5…`）。
-  - r42 未直接压测：**同 Scope 两条 Damage 链并发、同类型多 Lease 欠账批量、子 UniTask 先完成误归属**均未在实机出现（`uniPeak=1`、`uniTermHazard=0`）——欠账模型由纯逻辑单测覆盖，最内层状态机判定由代码审查+计数器覆盖；`SetException` 路径未触发；`FillSections`（`before==null`）未测到。
+- 当前最新源码构建：`DiceomancerCoop.dll` **933,888 B / SHA256 `96C0878E63AC98C50DBCF8E7C92C7D99A557FE6E3F94B7F0C9F1DC507C227BF5`**（第 43 轮**诊断构建 + UniTask 自测入口**，2027-01-02 22:03:12–22:06:16 验证过、已关闭归档；见 §32；含默认关闭的 `ResolutionTrace` 只读诊断 r43 + 默认关闭的 `DICE_COOP_UNITASK_PROBE=1` 自测入口；**127 tests passed**）
+  - r43 按 GPT 对 r42 的复审（只做三件事，不新增挂点 173 个不变）：**① 欠账模型修正**（`UniTaskLeaseDebtModel` 记录累计时存活数快照 `LiveAtLastNote`；严格 `==` 才批量关闭；存活数变化 → 清账重来（`unilease_debt_rebase`）；欠账 > 存活数 → fail-closed（`unilease_debt_anomaly`）；`Prune` 存活数 != 快照也清）；**② 同类型多 Lease 真实并发**（`ResolutionTrace.UniTaskProbe.cs`，仅 `DICE_COOP_UNITASK_PROBE=1` 时运行一次：自建 `async UniTask<int>` 两实例并发 → 欠账 1/2→2/2、`unilease_end ×2 match=batch_all_done`）；**③ 实际触发 SetException**（自建 `ProbeThrowAsync` 与真实 `Damage.AdjustDamage(null,null,0)` / `DealDamage(null)` → `unilease_terminal:exception`，自建异常 `caught=True`）。单测 127 passed（+28 断言）。
+  - r43 实测（探针版 `AAB65B7D…`，21:53:12–22:02:06，A 开探针 / B 不开）：A `unilease_begin/end` 87/87（探针自建 3 条：completed 2 + exception 1；真实 Damage 状态机 2 条 exception；正常 Damage 82 条全 completed）；B 124/124 全 completed；A `uniPeak=2、uniOverlapEvents=1`（来自探针并发），B `uniPeak=1`；`uniDebtAnomalies=0、uniDebtRebases=0、uniTermHazard=0、uniTermFallback=0`；`unscoped_shared_write` 0/0；choose_session A 8/8、B 7/7；A 状态不一致 2（@#6/#28，`同场座位变化(0,1)→重发敌人全量`，r28–r31 BattleScope 旧账）/ 分叉 0。归档 `build/incoming/fullauto-0.4.6.36-20270102-2153-r43-probe/`。
+  - r43 最终版验证（`96C0878E…`，22:03:12–22:06:16，两端探针均未开）：安装日志 `ResolutionTrace r43`、173 挂点；**0 条 probe 事件**；A win3 `unilease` 53/53、B win3 52/52，全部 `unilease_terminal:completed`；`uniPeak=1、overlap=0、debt=0、anomalies=0、rebases=0`；A `termIgnored=2`、B 0；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。归档 `build/incoming/fullauto-0.4.6.36-20270102-2203-r43-final/`。
+  - r43 未覆盖：真实 Damage 的 `SetException` 只在探针 null 实参路径触发（反射 `TargetInvocationException`），非正常对局真实异常；真实对局同类型多 Lease 并发仍无样本（`uniPeak=1`）；`unilease_debt_rebase/anomaly` 实机计数 0（仅单测）；`FillSections`/Running-at-cleanup/反制/GameOver/ChooseSession 嵌套仍未测。
+  - 上一个诊断构建（r42）：`B3061972…`，925,184 B，2027-01-02 21:29–21:34；UniTask 终态「最内层 async 状态机帧」、`UniTaskLeaseDebt` 纯类 + 20 断言、EnemySync 修复拆出独立分支；`unilease_terminal` A89/89、B73/73。见 §31 与 findings 第十次诊断。
   - 上一个诊断构建（r41）：`C5F4ACF7…`，922,112 B，2027-01-02 21:07–21:12（r41final）；UniTask Lease 真实终态（`SetResult/SetException`）、choose-session 仅由 Submit 结束、来源优先级统一、`FillSections` 兜底；`unilease_terminal` A90/90、B46/46，unscoped 0。见 §30 与 findings 第九次诊断。
   - 上一个诊断构建（r40）：`78695217…`，917,504 B，2027-01-02 20:26–20:45（r40a–r40d 四轮）；async void 同类型重叠 fail-closed + 完成欠账、`Damage.DealDamage/AdjustDamage` 显式 UniTask 因果（token）、`SubmitChangeRNumber` choose-session 父链、`ApplyScalePayload` 二次 HP 广播同步修复（B 6 轮 `baseline_end hpProduced=0`）；r40d `unscoped=0`。见 §29 与 findings 第八次诊断。
-  - 上一个诊断构建（r39）：`86382998…`，908,288 B，2027-01-02 03:31–03:36（r39final）；origin 分类提前、async void 显式 Lease + `PendingAsyncVoids` 关帧门、`ApplyScalePayload` 的 EncounterBaseline 影子边界、三层标签。见 §28 与 findings 第七次诊断。
   - 上一个诊断构建（r38）：`63A8909C…`，896,000 B，2027-01-02 00:10–00:27（r38a/r38b/r38c/r38d 四轮）；确认并排除远端 Control 应用在本地命令等待期间的误归（`origin=remoteControl`→unscoped）、定位 unscoped 写者为 `EnemySync.ApplyScalePayload`（难度缩放二次 HP 设值广播）、Trigger 栈身份核对 + AddTrigger Finalizer、CheckIsValid 全类型记录与终态三分类、诊断映射有界化（`_cmdRegs` 终态即移除，墓碑/摘要上限 128/64）。见 §27 与 findings 第六次诊断。
   - 上一个诊断构建（r37）：`6B8EE68B…`，886,272 B，2027-01-01 00:58–01:02；OperationScope 影子追踪（r37a/r37b 共 550 个 Scope 开始、548 闭合；B 端 14 个出牌 Scope 重现 Finish 后遗物 HP 归回原 Scope；B 端 4 条 unscoped 写入后来在 r38 定位为难度缩放应用）。见 §26 与 findings 第五次诊断。
   - 上一个诊断构建（r36）：`6954AFC1…`，871,424 B，2027-01-01 00:39–00:43；去掉 20 秒硬删帧、Finish/Resolve 对象身份关联、CommandFinished 按命令身份处理、清队两阶段确认、HP 四阶段/writer 租约；57 帧 0 误配，抓到 Finish 后 CommandTriggeredRelic 写 HP 反例（见 §25 与 findings 第四次诊断）。
@@ -1462,3 +1463,35 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 - **未在实机出现**：同 Scope 两条 Damage 链并发、同类型多 Lease 欠账批量、子 UniTask 先完成误归属（`uniTermHazard=0`）、`SetException`、`FillSections`（`before==null`）、idle AdjustDamage→scoped。
 - 仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；旧账同前（A 端 BattleScope 心跳、重叠 async void 无实例身份、EnemyPhase 仅 Layer、ChooseSession 单层）。
 - 下一步 r43：继续找能触发并发/异常路径的实机样本；补 P1 覆盖（Running-at-cleanup、反制、GameOver 等）。
+
+## 32. 第 43 轮（2027-01-02 21:53–22:06）：欠账模型严格 == / 存活数变化清账、UniTask 自测入口（并发两 Lease + SetException）
+
+> 诊断部分仍默认关闭（`DICE_COOP_RESOLUTION_TRACE=1`）；自测入口 `DICE_COOP_UNITASK_PROBE=1` 默认关闭，只在诊断启用时运行一次，不改正式同步行为。**173 个挂点，未新增**。不启动 Ticket、不做正式 ResolutionGroup。
+
+### 32.1 欠账模型修正（GPT 复审 P0 §1）
+- `UniTaskLeaseDebtModel` 每条记录 `Debt` + `LiveAtLastNote`（累计时存活数快照）。
+- `NoteCompletion`：严格 `d == liveCount` 才返回 true（批量关闭）；`d > liveCount` → 不关闭、`AnomalyCount++`、清该类型欠账（fail-closed）；`LiveAtLastNote != liveCount` → 清账重来、本次通知不计入（`RebaseCount++`，返回 false）。
+- `Prune`：存活 0 或存活 != 快照都清。
+- 诊断：`unilease_debt_rebase`（`rebasesTotal`）、`unilease_debt_anomaly`（`anomaliesTotal`）；`trace_map_stats` 增 `uniDebtAnomalies/uniDebtRebases`；`unilease_completion` 可带 `liveChanged=1` / `ANOMALY=1`。
+- 单测新增 4 组 / 28 断言：`LiveDropRebaseThenNewBatch`、`LiveDropWithoutPruneRebases`、`ExcessDebtFailsClosed`、`StrictEqualityOnly`；**127 passed**。
+
+### 32.2 UniTask 自测入口（GPT 复审 §2/§3）
+- 新增 `ResolutionTrace.UniTaskProbe.cs`（编译期引用 `$(GameDir)/Diceomancer_Data/Managed/UniTask.dll`，`Private=false`）：仅 `DICE_COOP_UNITASK_PROBE=1` 且诊断启用时运行一次。
+  - **A** 自建 `async UniTask<int> ProbeYieldAsync` 两实例并发：`#U1/#U2`，`liveSameType 1→2`；第 1 次完成欠账 1/2（不关）；第 2 次 2/2 → `unilease_end ×2 match=batch_all_done`。
+  - **B** 自建 `ProbeThrowAsync`：`unilease_completion … why=exception via=innermost_sm` → `unilease_end #U3 why=unilease_terminal:exception match=unique`；`caught=True ex=InvalidOperationException`（await 方仍收到异常）。
+  - **C** 真实状态机：反射 `Combat.Damage.AdjustDamage(null,null,0)` / `DealDamage(null)`（NRE 在 MoveNext 第一次解引用，不改游戏状态）→ `unilease_completion … why=exception via=innermost_sm` → `unilease_end #U4/#U5 why=unilease_terminal:exception match=unique`；`observed=True ex=TargetInvocationException`。
+
+### 32.3 实机（探针运行版 `AAB65B7D…`，933,888 B，21:53:12 启动、22:02:06 关闭，约 9 分钟）
+归档 `build/incoming/fullauto-0.4.6.36-20270102-2153-r43-probe/`（A-host 2,387,376 B `0CC3D21E…`；B-client 2,821,475 B `33C07CD5…`）；A 开 `DICE_COOP_UNITASK_PROBE=1`，B 不开：
+- A：`unilease_begin/end` 87/87 = 探针自建 3 条（`#U1/#U2` completed、`#U3` exception）+ 探针触发的真实 Damage 状态机 2 条（`#U4/#U5` exception）+ 正常 Damage 82 条（全 `completed`）；`uniPeak=2、uniOverlapEvents=1`、`uniDebtAnomalies=0、uniDebtRebases=0`、`uniTermIgnored=5`、`uniTermHazard=0`、`uniTermFallback=0`；choose_session 8/8；`unscoped_shared_write` 0；状态不一致 2（@#6/#28）/ 分叉 0。
+- B：`unilease_begin/end` 124/124 全 `completed`；`uniPeak=1`；choose_session 7/7；unscoped 0；不一致/分叉 0/0。
+
+### 32.4 最终版验证（`96C0878E…`，933,888 B，22:03:12 启动、22:06:16 关闭，约 3 分钟）
+- 安装日志 `ResolutionTrace r43 已启用（173 个挂点…）`；两端探针未开 → **0 条 `unitask_probe_` 事件**。
+- A win3：`unilease` 53/53 全 `completed`；B win3：52/52 全 `completed`；`uniPeak=1、overlap=0、debt=0、anomalies=0、rebases=0`；`termIgnored` A2/B0；unscoped 0/0；不一致 0/0、分叉 0/0。归档 `...-20270102-2203-r43-final/`（A 1,478,011 B `75FFF9EF…`、B 1,662,457 B `2E8D6844…`）。
+
+### 32.5 未覆盖 / 下一步
+- 真实 Damage 的 `SetException` 只在探针 null 实参路径触发（反射包装 `TargetInvocationException`），不是正常对局中的真实异常；自建异常为探针自身 `InvalidOperationException`。
+- 真实对局同类型多 Lease 并发仍无样本（`uniPeak=1`）；`unilease_debt_rebase` / `unilease_debt_anomaly` 实机计数 0，仅单测覆盖。
+- `FillSections`（`before==null`）、Running-at-cleanup、反制、GameOver 清队、ChooseSession 嵌套仍未测。`EnemySync` 修复分支不变（`sync/enemysync-scaling-fix` @ `b8799ae`）。
+- 仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；zip 仍为 r31。

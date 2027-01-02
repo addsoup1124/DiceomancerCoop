@@ -79,6 +79,12 @@
       <HintPath>$(GameDir)\Diceomancer_Data\Managed\Assembly-CSharp.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <!-- r43：诊断自测入口（ResolutionTrace.UniTaskProbe.cs，仅 DICE_COOP_UNITASK_PROBE=1 时运行）编译期需要 UniTask；
+         运行期游戏自身已加载 Managed/UniTask.dll，不额外打包。 -->
+    <Reference Include="UniTask">
+      <HintPath>$(GameDir)\Diceomancer_Data\Managed\UniTask.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="UnityEngine">
       <HintPath>$(GameDir)\Diceomancer_Data\Managed\UnityEngine.dll</HintPath>
       <Private>false</Private>

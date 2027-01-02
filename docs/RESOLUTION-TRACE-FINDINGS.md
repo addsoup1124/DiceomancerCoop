@@ -822,3 +822,68 @@ OperationScope #S44  (root=CommandCastCard(Strike), enc=5004#2)
 ## 结论
 - r42 把终态归属从「token 子串搜索」收紧为「最内层状态机帧 + 被跟踪类型匹配」，并保留 fallback 路径与三个计数（ignored/hazard/fallback）；欠账模型抽为可单测纯类并补齐 6 个测试方法；EnemySync 同步修复拆出独立分支与审阅文档。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。下一步 r43：继续找能触发并发/异常路径的实机样本（同 Scope 两条 Damage、SetException、FillSections）；补 P1 覆盖（Running-at-cleanup、反制、GameOver 等）。
+
+---
+
+# 第十一次诊断（r43，2027-01-02 21:53–22:06）：欠账模型严格 == 与存活数变化清账、UniTask 自测入口（并发两 Lease + SetException）
+
+**目的**：按 GPT 对 r42 的复审，只做三件事，不新增挂点（173 个不变）、不启动 Ticket、不做正式 ResolutionGroup：① 修欠账模型在存活数变化时的边界（严格 ==、存活数变化清账重来、超额 fail-closed）+ 交叉单测；② 同类型多 Lease 真实并发验证（可控入口，不改正式同步行为）；③ 实际触发一次 SetException（自建状态机 + 真实 AdjustDamage/DealDamage）。
+
+**构建**：
+- 探针运行版 `AAB65B7D8F250A68695A873CF31A81FC1210DFB36A380D11AFF46F9616A8A43E`（933,888 B，173 挂点；含 ResolutionTrace.UniTaskProbe.cs 与 UniTask 编译期引用；安装日志仍打 r42——标签是跑完后才改的）；
+- 最终交付版 `96C0878E63AC98C50DBCF8E7C92C7D99A557FE6E3F94B7F0C9F1DC507C227BF5`（933,888 B，173 挂点；安装日志 r43；含 DICE_COOP_UNITASK_PROBE=1 自测入口，默认关闭）；Core `FB98BE83…` 未变；**127 tests passed**（r42 的 99 + 28 新断言）。
+
+## 1. 欠账模型修正（GPT 复审 P0 §1）
+- UniTaskLeaseDebtModel 每条欠账记录 Debt + LiveAtLastNote（累计时存活数快照）。
+- NoteCompletion 只认**严格 ==**（d == liveCount 才返回 true 批量关闭）；d > liveCount → **不关闭**、记 AnomalyCount、清该类型欠账（fail-closed）。
+- 存活数在批量收尾前变化（LiveAtLastNote != liveCount）→ 清空该类型旧欠账、重新计数；触发这次变化的通知**不计入**新批次（保守）。
+- Prune 不再只看存活归零：存活数 != 快照也清（2→1 的陈旧欠账会被清掉）。
+- 诊断事件：unilease_debt_rebase（清账重来，带 ebasesTotal）、unilease_debt_anomaly（超额 fail-closed，带 nomaliesTotal）；	race_map_stats 增 uniDebtAnomalies/uniDebtRebases；unilease_completion 行可带 liveChanged=1 / ANOMALY=1。
+- **单测**（uild/tests/0.4.6.34/Program.cs，新增 4 组 / 28 断言，总计 127 passed）：
+  - TestUniTaskDebtLiveDropRebaseThenNewBatch：2 Lease 欠账 1 → 外部关 1 个 → Prune 清账 → 新批次 1 Lease 一次关闭（不继承旧欠账）；
+  - TestUniTaskDebtLiveDropWithoutPruneRebases：存活 2→1 且未 Prune → 下一次完成通知清账重来（RebaseCount=1）、不关 Lease → 新批次严格 == 关闭；
+  - TestUniTaskDebtExcessDebtFailsClosed：5 Lease 累计欠账 4 → 存活骤降 2 → 通知返回 false、AnomalyCount=1、欠账清零 → 之后按新批次正常走；
+  - TestUniTaskDebtStrictEqualityOnly：3 Lease 欠账 2 → 存活变 2 → 清账重来 → 新批次 2/2 才关。
+
+## 2. 同类型多 Lease 真实并发（GPT 复审 §2）—— 自测入口 + 实机
+- 新增 ResolutionTrace.UniTaskProbe.cs（**仅 DICE_COOP_UNITASK_PROBE=1 且诊断启用时运行一次**，默认关闭；不改任何正式同步行为；需要编译期引用游戏自带 Managed/UniTask.dll，运行期游戏已加载，Private=false 不打包）。
+- **A. 自建同类型两个 Lease 并发**（sync UniTask<int> ProbeYieldAsync，与 AdjustDamage 同一个 AsyncUniTaskMethodBuilder<int>）：
+  - unilease_begin #U1 liveSameType=1 → #U2 liveSameType=2；
+  - 第 1 次完成：liveSameType=2 completionDebt=1（不关）；
+  - 第 2 次完成：liveSameType=2 completionDebt=2 → unilease_end #U1/#U2 双条 match=batch_all_done；
+  - 两条 Lease 都是 scope=unscoped startOrigin=idle:other（探针 idle 调用，符合预期）。
+- **B. 自建状态机异常**：unilease_completion … why=exception via=innermost_sm → unilease_end #U3 why=unilease_terminal:exception match=unique；unitask_probe_exception_observed caught=True ex=InvalidOperationException —— **await 方仍收到异常、没有被吞掉**。
+- **C. 真实游戏状态机 SetException**：反射调用 Combat.Damage.AdjustDamage(null,null,0) 与 DealDamage(null)（null 实参在 MoveNext 第一次解引用即抛，不改游戏状态）→ DamageCallPrefix 建 Lease（#U4/#U5）→ unilease_completion … why=exception via=innermost_sm → unilease_end … why=unilease_terminal:exception match=unique；unitask_probe_real_exception_observed observed=True ex=TargetInvocationException（反射包装的原始异常）。
+- **实机正常对局**（探针开在 A；B 不开）：A 87 次 unilease_begin/end 中 3 条 probe（why=completed ×1 与 why=exception ×2），其余 84 条正常 Damage 链全部 unilease_terminal:completed；B 124/124 全部 completed，uniPeak=1。
+- **注意能力边界**：并发验证证明「欠账 1/2 → 2/2 才批量关闭、不会在第 1 次完成时提前关」，仍是**类型级 + 欠账**，不是实例级身份。
+
+## 3. r43 实机（探针运行版 AAB65B7D…，21:53:12 启动、22:02:06 关闭，约 9 分钟）
+归档 uild/incoming/fullauto-0.4.6.36-20270102-2153-r43-probe/（A-host 2,387,376 B  CC3D21E…；B-client 2,821,475 B 33C07CD5…）：
+
+| 指标 | A（探针开） | B（无探针） |
+|---|---|---|
+| win_entered | 3 | 3 |
+| unilease_begin / end | 87 / 87 | 124 / 124 |
+| 探针自建 Lease | 3（#U1/#U2/#U3） | 0 |
+| unilease_completion 次数 | 87（completed 84 = 正常 82 + 探针并发 2；exception 3 = 自建 1 + 真实 Damage 2） | 124（全 completed） |
+| unilease_end why | completed 84（82 正常 Damage + 2 probe 并发）+ exception 3（1 自建 + 2 真实） | completed 124 |
+| uniPeak / uniOverlapEvents | **2 / 1** | 1 / 0 |
+| uniDebtAnomalies / uniDebtRebases | 0 / 0 | 0 / 0 |
+| uniTermIgnored / uniTermHazard / uniTermFallback | 5 / 0 / 0 | 0 / 0 / 0 |
+| choose_session_begin / end | 8 / 8 | 7 / 7 |
+| unscoped_shared_write | **0** | **0** |
+| 状态不一致 / 状态分叉 | 2 / 0 | 0 / 0 |
+
+- A 的 uniPeak=2、uniOverlap=1 即探针 A（同类型两 Lease 并发）产生；**正常对局仍无同类型并发样本**。
+- A 2 次状态不一致（@#6、@#28）与 r42 同源：同场座位变化（0,1）→ 下一轮重发敌人全量（r28–r31 BattleScope 旧账）；r43 改动只在欠账模型与诊断探针，不影响该路径。
+
+## 4. 最终版验证（96C0878E…，22:03:12 启动、22:06:16 关闭，约 3 分钟）
+- 安装日志 ResolutionTrace r43 已启用（173 个挂点…）；探针未开时 **0 条 unitask_probe_ 事件**（默认关闭）。
+- A win 3 / B win 3；unilease_begin/end A **53/53**、B **52/52**，全部 unilease_terminal:completed；uniPeak=1、overlap=0、debt=0、anomalies=0、rebases=0；	ermIgnored A 2 / B 0，hazard=0，allback=0；unscoped_shared_write 0/0；状态不一致 0/0、分叉 0/0。归档 uild/incoming/fullauto-0.4.6.36-20270102-2203-r43-final/。
+
+## 5. 未覆盖 / 限制（如实）
+- 真实 Damage 的 SetException **只在探针的 null 实参路径触发**（反射 TargetInvocationException 包裹），不是正常对局中的真实异常样本；自建 ProbeThrowAsync 的异常是探针自身抛出的 InvalidOperationException。
+- 真实对局中同类型多 Lease 并发仍未出现（uniPeak=1）；并发规则由探针 A + 单测覆盖。
+- unilease_debt_rebase / unilease_debt_anomaly 实机计数均 0（未触发），只由单测覆盖。
+- FillSections（efore==null）、Running-at-cleanup、反制、GameOver 清队、ChooseSession 嵌套仍未测；EnemySync 修复分支不变（独立分支 sync/enemyscaling-fix @ 8799ae）。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。
