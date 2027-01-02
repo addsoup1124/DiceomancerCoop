@@ -1,4 +1,4 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 50 docs + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 51 docs + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
@@ -9,6 +9,13 @@ LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 141/141 tests pass.
+- Round 51 docs only (no code change; binary remains 498923EE, 940,544 B, 173 hooks):
+  HP-REVISION-PROTOCOL-DESIGN.md v3: DeltaBatch (already-settled per-section diffs) is NOT rebasable - BaseRev < hostNextRev
+  -> HpReject(RebaseUnsafe); Set rebasable; From must match authority when BaseRev == hostNextRev; DamageIntent is
+  future work. Death/win gated on authority: CheckDeath/CommandEnemyDeath/CheckWinOrLose blocked while pending ops
+  exist and authorityDead=false; authorityDead set by host HpCommit all-zero, then each peer runs its local death chain once.
+  Watermarks: per (peer,enemy) contiguous Seq, terminated includes HpReject, PeerIncarnation for reconnect, opLog
+  eviction never replays Seq<=watermark (returns HpSnapshot). NetMsg 35-39; HpSnapshot independent of EnemyStateAction.
 - Round 50 docs only (no code change; binary remains 498923EE, 940,544 B, 173 hooks):
   HP-REVISION-PROTOCOL-DESIGN.md v2: complete request-commit-ack-snapshot-replay state machine with EncounterEpoch,
   per-enemy (epoch,enemyId,rev), Authoritative State + Pending Local Operations, OpId=(Peer,Seq), host-directed

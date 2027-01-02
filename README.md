@@ -3,7 +3,7 @@
 非官方《Diceomancer》联机协作 + 自动玩家 mod 的源码仓库（仅供审阅/开发）。
 与 UltraPiggyStudio 无关；仓库**不包含**任何游戏本体文件、反编译源码、游戏 DLL 或本地化资源，也不包含运行日志/存档/配置。
 
-当前快照：2027-01-03，0.4.6.36，插件源码对应**诊断构建** `498923EE…`（r48，940,544 B，173 个挂点，含默认关闭的 ResolutionTrace、默认关闭的 UniTask 自测入口与生命周期探针 `DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve|gameover_at_finish`；同步修复已拆 `sync/enemysync-scaling-fix` 分支（行为修复基线 `b8799ae`；当前 HEAD `d879302` 仅同步注释，无行为变化）+ `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），141 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§39 和 `docs/RESOLUTION-TRACE-FINDINGS.md`；同步线设计稿见 `docs/HP-REVISION-PROTOCOL-DESIGN.md`（v2：请求—提交—确认—快照—重放状态机，只设计）（r48：更正 HP 通道口径——两条 HP 路径都在 Control 通道、kind 23 与 kind 42 无共享 revision；`SendOrdered`/`ApplyHpDeltaBatch` 注释对齐；探针 inject 后移）。
+当前快照：2027-01-03，0.4.6.36，插件源码对应**诊断构建** `498923EE…`（r48，940,544 B，173 个挂点，含默认关闭的 ResolutionTrace、默认关闭的 UniTask 自测入口与生命周期探针 `DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve|gameover_at_finish`；同步修复已拆 `sync/enemysync-scaling-fix` 分支（行为修复基线 `b8799ae`；当前 HEAD `d879302` 仅同步注释，无行为变化）+ `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），141 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§40 和 `docs/RESOLUTION-TRACE-FINDINGS.md`；同步线设计稿见 `docs/HP-REVISION-PROTOCOL-DESIGN.md`（v3：Delta 重基语义分类、死亡链延迟门控、水位线/重连契约、NetMsg 35–39，只设计）（r48：更正 HP 通道口径——两条 HP 路径都在 Control 通道、kind 23 与 kind 42 无共享 revision；`SendOrdered`/`ApplyHpDeltaBatch` 注释对齐；探针 inject 后移）。
 完整历史与最新实测状态见 [`docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`](docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md)（**架构定案看 §18–§23；最新诊断与实测看 §24–§37**），**给外部审阅者的一页摘要见 [`docs/REVIEW-BRIEF.md`](docs/REVIEW-BRIEF.md)**。
 
 ## 目录

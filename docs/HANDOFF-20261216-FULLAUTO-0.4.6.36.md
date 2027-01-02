@@ -6,7 +6,9 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **940,544 B / SHA256 `498923EEDAD1139E73E989E34A1DA5BCEB660F8ACB784347B0697E47CDC1509C`**（r48 诊断构建，**r49/r50 未改代码**；见 §38、§39 与 `docs/HP-REVISION-PROTOCOL-DESIGN.md`；**141 tests passed**）
+- 当前最新源码构建：`DiceomancerCoop.dll` **940,544 B / SHA256 `498923EEDAD1139E73E989E34A1DA5BCEB660F8ACB784347B0697E47CDC1509C`**（r48 诊断构建，**r49/r50/r51 未改代码**；见 §38–§40 与 `docs/HP-REVISION-PROTOCOL-DESIGN.md`；**141 tests passed**）
+  - r51（**不改代码、不新增挂点、不改同步、不动诊断线与同步分支**）：HP revision 协议设计稿 **v3**（`docs/HP-REVISION-PROTOCOL-DESIGN.md`）——按 GPT 对 v2 的复审修订：**① Delta 重基语义分类**（`DamageEvents` 的 DeltaBatch 是原版 `TakeDamage` 后按段前后差算出的已结算差量，不是可重放意图；`Set` 可重基、`DeltaBatch` 在 `BaseRev < hostNextRev` 时 **`HpReject(RebaseUnsafe)`**，`BaseRev == hostNextRev` 须校验 `From` 与权威段值一致，未来 `DamageIntent` 才可主机重算）；**② 死亡/胜负延迟门控**（原版 `TakeDamage → CheckDeath → CommandEnemyDeath → EnemyDieStart`、`Character` 构造 `LogicTickEvent += CheckDeath`、插件 `CheckDeathIfDead` 都会在发 `ClientHpOp` 之前触发死亡；v3 在 `CharacterEnemy.CheckDeath`/`CommandEnemyDeath`/`CheckWinOrLose` 门控，客户端乐观归零只显示不死亡，`authorityDead` 由主机 `HpCommit` 全段 0 置位后各端各执行一次本地死亡链）；**③ 水位线/重连契约**（`Seq` 按 (peer,enemy) 连续只对实际发出 HP 操作递增；`PeerWatermark` 含 `HpCommit` 与 `HpReject` 终结；`PeerIncarnation` 防重连 OpId 冲突；opLog 淘汰后按 watermark 禁止重放、回 `HpSnapshot`）；**④ NetMsg 35–39 与独立 `HpSnapshot`**（不复用 `EnemyStateAction`；`HpSnapshot` 只清单怪 Pending）。
+  - r51 未改：代码 0 改动、挂点仍 173、二进制仍 r48 `498923EE…`、zip 仍 r31；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）未动；BattleScope 竞态未修；未冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；下一步：评审 v3 §11 → 通过后新开 `sync/hp-revision` 做最小实现。
   - r50（**不改代码、不新增挂点、不改同步、不动诊断线与同步分支**）：HP revision 协议设计稿 **v2**（`docs/HP-REVISION-PROTOCOL-DESIGN.md`）——补全「请求—提交—确认—快照—重放」状态机：**EncounterEpoch**（主机分配，键 `(Epoch, EnemyId, Rev)`，每怪独立）、**Pending 层**（Authoritative State + Pending Local Operations；本地显示=Apply(auth,pending)；收到他人 commit 先更新 auth 再重放 Pending；GPT 的 Set7+Δ3 例子走查最终 7/7）、**OpId=(Peer,Seq)** 去重、**独立通道**（`ClientHpOp` 主机定向请求 → `HpCommit` 广播带 `ResultSections[]`；`HpReject`/`HpSnapshotRequest`/`HpSnapshot`；建议 `NetMsg` 35–39）、**baseRev 冲突规则**（`==` 直接应用、`<` 时 Delta/Set 主机重基、`>`/目标消失/越界/epoch 不匹配 → `HpReject` 回滚）、**快照**带 `HpEpoch`+每怪 `HpRev[]`+每 peer `PeerWatermark[]` 且 **HpRev 只门控 HP**（意图/状态沿用原判据）、**内部缩放/初始化纳入 revision**（`HostInternalHpUpdate` → `HpCommit{Internal}`；HP 与 rev 同边界读）、**ContentVersion 7→8**、`DICE_COOP_HPREV` 为主机决定的会话级模式；§11 列 8 个待评审问题、§12 测试计划。
   - r50 未改：代码 0 改动、挂点仍 173、二进制仍 r48 `498923EE…`、zip 仍 r31；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）未动；BattleScope 竞态未修；未冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；下一步：评审 v2 §11 → 通过后新开 `sync/hp-revision` 做最小实现。
   - r48 实测（`498923EE…`）：counter 轮（23:56:38–23:58:18，A 开探针/B 不开，各 2 胜；归档 `...-20270103-2356-r48-counter/`，A 686,453 B `4E1AB1A9…`、B 746,212 B `4D5F9485…`）`lifecycle_probe_counter_inject`（在回读之后）→ `lifecycle_probe_counter_verify` → `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered`；A `unilease` 20/20、B 16/16；0 不一致。最终回归（23:58:40–00:01:15，探针全关；归档 `...-20270103-2358-r48-final/`，A 1,104,775 B `7143A67C…`、B 1,113,010 B `F4D0EB12…`）：`ResolutionTrace r48`、173 挂点、0 probe；A/B 各 3 胜；`unilease` A 31/31、B 19/19 全 completed；choose_session 9/9 与 8/8；unscoped 0/0；状态不一致 0/0、分叉 0/0。
@@ -1684,4 +1686,31 @@ r45 最终版 @#8（A 本地 7/60 vs 对方 10/60）时间线（A=房主、B=客
 - 代码 0 改动、挂点仍 173、zip 仍 r31、二进制仍 r48 `498923EE…`；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）均未动。
 - BattleScope 竞态未修（本设计稿是其协议化方向）；反制/Running-at-cleanup 仍为探针注入。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；下一步：评审 v2 §11 → 通过后新开独立分支 `sync/hp-revision` 做最小实现。
+
+
+## 40. 第 51 轮（2027-01-03）：HP revision 协议设计稿 v3（Delta 重基语义分类、死亡链延迟门控、水位线/重连契约、NetMsg 独立消息）（r51，只设计不改代码）
+
+> r51 **不改任何代码、不新增挂点（仍 173 个）、不改同步行为、不动诊断主线和 `sync/enemysync-scaling-fix` 分支**。不启动 Ticket、不做正式 ResolutionGroup。
+
+### 40.1 Delta 重基：不默认接受（GPT 复审 §1）
+- 事实：`DamageEvents.Postfix` 是原版 `TakeDamage` 后按段前后差算出的**已结算逐段差量**（`From`/`To` 仅诊断）；`ApplyHpDeltaBatchArray` 逐段 `before - delta` clamp，不按新状态重算跨段伤害。
+- GPT 反例：基准 `[1,5]`→`[0,3]`（Delta `[−1,−2]`）；主机先有他人操作到 `[0,5]`；直接重基得 `[0,3]`，而按当前状态重算 3 点伤害应为 `[0,2]`。
+- v3 §5 分类：`Set` 在 `BaseRev < hostNextRev` 可重基；`DeltaBatch` 不可重基 → `HpReject(RebaseUnsafe)`（`BaseRev == hostNextRev` 时须校验 `From` 与权威段值，不符 `HpReject(StaleBase)`）；`DamageIntent` 为未来工作（主机可重算，本期不实现）；`BaseRev > hostNextRev` → `HpReject(BadBaseRev)`。
+
+### 40.2 死亡/胜负延迟门控（GPT 复审 §2）
+- 原版链：`Character.TakeDamage` → … → `CharacterEnemy.SetHealthPoint` → `BreakEnemyCurrentHealthBar` → `CheckDeath()` → `CommandEnemyDeath` → `EnemyDieStart`（`EnemyPerish`/`DeathLogic`/`RemoveAllAbilities`/1s/Destroy）；`Character` 构造 `LogicTickEvent += CheckDeath`（周期）；插件 `CheckDeathIfDead` 也会调 `CheckDeath()`；`BattleManager.CheckWinOrLose` → `CommandBattleOver(true)` → `Win()`。
+- v3 §6.5：客户端乐观 HP 可即时显示；在 `CharacterEnemy.CheckDeath()`（+`CommandEnemyDeath` 构造双保险）门控——有未终结 Pending 且 `authorityDead=false` 时直接返回；`authorityDead` 由主机 `HpCommit` 全段 0（或权威快照/`HpSnapshot`）置位后各端各执行一次本地死亡链；`CheckWinOrLose`/`CommandBattleOver(true)` 要求权威确认；不改成「只有主机 CheckDeath」；乐观归零被 `HpReject` 否决时死亡从未发生、静默写回恢复 HP。
+
+### 40.3 水位线与重连契约（GPT 复审 §3）
+- 传输保证成立（`SendToHost` reliable；LiteNet `ReliableOrdered`；Steam `k_EP2PSendReliable` channel 0）。
+- 定义：`Seq` 按 (peer, enemy) 连续、只对实际发出 HP 操作 +1；`PeerWatermark` = 主机已**终结**（`HpCommit` 与 `HpReject` 都算）的最大连续 Seq；`PeerIncarnation` 防重连 OpId 冲突（旧 incarnation → `HpReject(StaleIncarnation)`）；`opLog` 淘汰后 `Seq <= watermark` 禁止重放——命中 opLog 重发结论、已淘汰回 `HpSnapshot`；`HpSnapshot` 只清该怪 Pending。
+
+### 40.4 NetMsg 35–39 与独立 HpSnapshot（GPT 复审 §4）
+- `Protocol.cs` 最后已定义 `HeadSeqSync = 34` → 35 `ClientHpOp`、36 `HpCommit`、37 `HpReject`、38 `HpSnapshotRequest`、39 `HpSnapshot`（合并前检查并行分支）。
+- `HpSnapshot` 独立、不复用 `EnemyStateAction`（后者常规全量含 HP+意图+状态，扩展 `HpEpoch`/`HpRev[]`/`PeerWatermark`，**HpRev 只门控 HP**）。
+
+### 40.5 未改 / 限制
+- 代码 0 改动、挂点仍 173、zip 仍 r31、二进制仍 r48 `498923EE…`；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）均未动。
+- v3 仍为设计稿：§11 列 8 个待评审问题；§12 测试计划含 Delta 重基分类与死亡门控用例。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；下一步：评审 v3 §11 → 通过后新开 `sync/hp-revision` 做最小实现。
 
