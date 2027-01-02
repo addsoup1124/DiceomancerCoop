@@ -1163,3 +1163,31 @@ r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 1
 - BattleScope 竞态**未修**（设计稿是其修复方向的协议化）；反制/Running-at-cleanup 仍为探针注入；`EnemySync` 修复仍在独立分支。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。
 
+
+---
+
+# 第十八次记录（r50，2027-01-03）：HP revision 协议设计稿 v2（请求—提交—确认—快照—重放状态机）；只设计、不改代码
+
+**范围**：按 GPT 对 r49 的复审，r50 **不改任何代码、不新增挂点（仍 173 个）、不改同步行为、不动诊断主线和 `sync/enemysync-scaling-fix` 分支**；只把 `docs/HP-REVISION-PROTOCOL-DESIGN.md` 从 v1 补成 v2（完整状态机）。
+
+## 1. v2 补全了什么（对照 GPT 复审）
+- **EncounterEpoch**：主机分配、随遭遇递增；revision 键 = `(EncounterEpoch, EnemyId, Revision)`，每怪独立；旧 epoch 迟到消息一律拒绝（不依赖节点下标/敌人 ID 不重复）。
+- **Pending 层**：客户端状态拆为 `Authoritative State（authHp + appliedRev）` 与 `Pending Local Operations`；本地显示 = `Apply(authHp, pending)`。收到他人 `HpCommit` → 更新 auth、推进 appliedRev、**重放剩余 Pending**、静默写回；收到自己的确认 → 移除 Pending 再重放。GPT 的 Set7+Δ3 例子走查：最终主机 7 / B 7（旧草案会得 4）。
+- **OpId**：`(PeerId, LocalOpSeq)`；主机 `opLog` 去重并重发同一 `HpCommit`；客户端凭 OpId 精确移除 Pending。
+- **独立请求/提交通道**：`ClientHpOp` 走主机定向请求（`SendToHost`，不广播——因为现有 `OnRemoteControl` 会先转发后处理）；主机验证/定序/应用后广播 `HpCommit`（带主机算好的 `ResultSections[]`）；另有 `HpReject`、`HpSnapshotRequest`、`HpSnapshot`；建议新 `NetMsg` 35–39。
+- **baseRev 冲突规则**：`BaseRev == hostNextRev` 直接应用；`<` 时 Delta/Set 均可在主机权威状态上重基（`Rebased=1`，以 `HpCommit.ResultSections` 定稿）；`>`/目标消失/段越界/epoch 不匹配 → `HpReject`，客户端回滚重算；`BaseRev` 真正参与验证。
+- **快照**：`HpEpoch` + 每怪 `HpRev[]` + 每 peer `PeerWatermark[]`；**HpRev 只门控 HP**，意图/特殊状态沿用原判据（不整只怪跳过）；Pending 是否已包含由 `PeerWatermark` 判定（移除 `Seq ≤ watermark`，其余重放）。
+- **主机内部缩放纳入 revision**：`HostInternalHpUpdate`（缩放/初始化/`SuppressHpEvents` 包住的写血）→ bump rev + `HpCommit{Internal}`；快照 HP 与 rev 同一一致性边界读取。
+- **ContentVersion 7 → 8**；`DICE_COOP_HPREV` 为**主机决定的会话级模式**（握手下发，禁止 A 开 B 关）。
+- **缺口恢复**：commitBuffer 有界 + 超时/超限 → `HpSnapshotRequest`；不能无限等待。
+- **待评审问题**（§11）：Delta 重基语义边界、死亡/胜负副作用是否只认主机权威、per-peer 可靠有序假设、NetMsg 编号/是否复用 EnemyStateAction、主机自身乐观、快照与 commit 竞争、`OrderKey` 去留、快照请求风暴。
+- **测试计划**（§12）：Core 单测（Pending 状态机、OpId 去重、watermark、epoch、内部缩放 bump）+ 双开实机（r45 @#8 场景、并发 Set/Delta、回血、分段归零、死亡边界、抖动重连、回退开关）。
+
+## 2. 已冻结决策（按 GPT r49 复审 §四）
+1. 每怪独立，键 `EncounterEpoch + EnemyId`；2. 乐观反馈 + Pending 重放，禁止直接覆盖；3. `ClientHpOp` 主机定向请求 → `HpCommit` 广播；5. `ContentVersion 8` 先要求双方一致；另：OpId、主机去重、`HpCommit` 带 `ResultSections[]`、快照 `HpRev` + `PeerWatermark`、缺口有限缓冲、内部写入纳入 revision、HpRev 只门控 HP。
+
+## 3. 未改 / 限制
+- 代码 0 改动、挂点仍 173、zip 仍 r31、二进制仍 r48 `498923EE…`；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）均未动。
+- BattleScope 竞态未修（本设计稿是其协议化方向）；反制/Running-at-cleanup 仍为探针注入。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；下一步：评审 v2 §11 → 通过后新开独立分支 `sync/hp-revision` 做最小实现。
+

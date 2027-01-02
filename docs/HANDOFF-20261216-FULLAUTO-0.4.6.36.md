@@ -6,10 +6,12 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **940,544 B / SHA256 `498923EEDAD1139E73E989E34A1DA5BCEB660F8ACB784347B0697E47CDC1509C`**（r48 诊断构建，**r49 未改代码**，2027-01-03 文档整理 + 协议设计；见 §37、§38 与 `docs/HP-REVISION-PROTOCOL-DESIGN.md`；**141 tests passed**）
+- 当前最新源码构建：`DiceomancerCoop.dll` **940,544 B / SHA256 `498923EEDAD1139E73E989E34A1DA5BCEB660F8ACB784347B0697E47CDC1509C`**（r48 诊断构建，**r49/r50 未改代码**；见 §38、§39 与 `docs/HP-REVISION-PROTOCOL-DESIGN.md`；**141 tests passed**）
+  - r50（**不改代码、不新增挂点、不改同步、不动诊断线与同步分支**）：HP revision 协议设计稿 **v2**（`docs/HP-REVISION-PROTOCOL-DESIGN.md`）——补全「请求—提交—确认—快照—重放」状态机：**EncounterEpoch**（主机分配，键 `(Epoch, EnemyId, Rev)`，每怪独立）、**Pending 层**（Authoritative State + Pending Local Operations；本地显示=Apply(auth,pending)；收到他人 commit 先更新 auth 再重放 Pending；GPT 的 Set7+Δ3 例子走查最终 7/7）、**OpId=(Peer,Seq)** 去重、**独立通道**（`ClientHpOp` 主机定向请求 → `HpCommit` 广播带 `ResultSections[]`；`HpReject`/`HpSnapshotRequest`/`HpSnapshot`；建议 `NetMsg` 35–39）、**baseRev 冲突规则**（`==` 直接应用、`<` 时 Delta/Set 主机重基、`>`/目标消失/越界/epoch 不匹配 → `HpReject` 回滚）、**快照**带 `HpEpoch`+每怪 `HpRev[]`+每 peer `PeerWatermark[]` 且 **HpRev 只门控 HP**（意图/状态沿用原判据）、**内部缩放/初始化纳入 revision**（`HostInternalHpUpdate` → `HpCommit{Internal}`；HP 与 rev 同边界读）、**ContentVersion 7→8**、`DICE_COOP_HPREV` 为主机决定的会话级模式；§11 列 8 个待评审问题、§12 测试计划。
+  - r50 未改：代码 0 改动、挂点仍 173、二进制仍 r48 `498923EE…`、zip 仍 r31；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）未动；BattleScope 竞态未修；未冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；下一步：评审 v2 §11 → 通过后新开 `sync/hp-revision` 做最小实现。
+  - r48 实测（`498923EE…`）：counter 轮（23:56:38–23:58:18，A 开探针/B 不开，各 2 胜；归档 `...-20270103-2356-r48-counter/`，A 686,453 B `4E1AB1A9…`、B 746,212 B `4D5F9485…`）`lifecycle_probe_counter_inject`（在回读之后）→ `lifecycle_probe_counter_verify` → `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered`；A `unilease` 20/20、B 16/16；0 不一致。最终回归（23:58:40–00:01:15，探针全关；归档 `...-20270103-2358-r48-final/`，A 1,104,775 B `7143A67C…`、B 1,113,010 B `F4D0EB12…`）：`ResolutionTrace r48`、173 挂点、0 probe；A/B 各 3 胜；`unilease` A 31/31、B 19/19 全 completed；choose_session 9/9 与 8/8；unscoped 0/0；状态不一致 0/0、分叉 0/0。
   - r49（**不改代码、不新增挂点、不改同步、不扩展 ResolutionTrace**）：① 修正 r48 findings 标题时间 → `2027-01-02 23:56–2027-01-03 00:01`；② README 阅读指引 → 「架构定案看 §18–§23；最新诊断与实测看 §24–§37」；③ README/REVIEW-BRIEF/HANDOFF 顶部同步分支说明 → `sync/enemysync-scaling-fix`（行为修复基线 `b8799ae`；当前 HEAD `d879302` 仅同步注释，无行为变化）；④ 新增 `docs/HP-REVISION-PROTOCOL-DESIGN.md`（HP revision 协议设计稿：主机权威 revision 每怪一个、全量带 `HpRev[]`、kind 42 带 `Rev`、接收端按 `appliedRev` 判定、乐观操作规则、回退开关、待决问题；只设计不写实现）。
   - r49 未改：代码 0 改动、挂点仍 173、zip 仍 r31；BattleScope 竞态未修（设计稿是其协议化方向）；未冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup。
-  - r48 实测（`498923EE…`）：counter 轮（23:56:38–23:58:18，A 开探针/B 不开，各 2 胜；归档 `...-20270103-2356-r48-counter/`，A 686,453 B `4E1AB1A9…`、B 746,212 B `4D5F9485…`）`lifecycle_probe_counter_inject`（在回读之后）→ `lifecycle_probe_counter_verify` → `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered`；A `unilease` 20/20、B 16/16；0 不一致。最终回归（23:58:40–00:01:15，探针全关；归档 `...-20270103-2358-r48-final/`，A 1,104,775 B `7143A67C…`、B 1,113,010 B `F4D0EB12…`）：`ResolutionTrace r48`、173 挂点、0 probe；A/B 各 3 胜；`unilease` A 31/31、B 19/19 全 completed；choose_session 9/9 与 8/8；unscoped 0/0；状态不一致 0/0、分叉 0/0。
   - 上一个诊断构建（r47）：`B8A82F62…`，940,544 B，2027-01-02 23:32–23:39；`_isCountered` 逐级 BaseType + 回读、InBattleSeats/SameBattleAs 更正、BattleScope 竞态日志实证；141 tests passed。见 §36 与 findings 第十五次诊断。
   - 上一个诊断构建（r46）：`8457A042…`，939,520 B，2027-01-02 23:11–23:21；反制探针改为仅置 `_isCountered`、注释修正、BattleScope 分析；141 tests passed。见 §35 与 findings 第十四次诊断。
   - 上一个诊断构建（r45）：`F1D64191…`，939,520 B，2027-01-02 22:59–23:02；生命周期 P1 定向取样（反制 + Running-at-cleanup）、更正 r44 盘点口径；141 tests passed。见 §34 与 findings 第十三次诊断。
@@ -1656,4 +1658,30 @@ r45 最终版 @#8（A 本地 7/60 vs 对方 10/60）时间线（A=房主、B=客
 ### 38.3 未改 / 限制
 - 代码 0 改动、挂点仍 173、zip 仍 r31；BattleScope 竞态未修（设计稿是其协议化方向）；反制/Running-at-cleanup 仍为探针注入；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix`（HEAD `d879302`）。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。
+
+
+## 39. 第 50 轮（2027-01-03）：HP revision 协议设计稿 v2（请求—提交—确认—快照—重放状态机）（r50，只设计不改代码）
+
+> r50 **不改任何代码、不新增挂点（仍 173 个）、不改同步行为、不动诊断主线和 `sync/enemysync-scaling-fix` 分支**。不启动 Ticket、不做正式 ResolutionGroup。
+
+### 39.1 v2 补全（对照 GPT r49 复审）
+- **EncounterEpoch**：主机分配、随遭遇递增；revision 键 `(EncounterEpoch, EnemyId, Revision)`，每怪独立；旧 epoch 迟到消息一律拒绝（不依赖节点下标/敌人 ID）。
+- **Pending 层**：`Authoritative State（authHp + appliedRev）` + `Pending Local Operations`；本地显示 = `Apply(authHp, pending)`；收到他人 `HpCommit` → 更新 auth、推进 appliedRev、重放剩余 Pending、静默写回；收到自己的确认 → 移除 Pending 再重放。GPT 的 Set7+Δ3 例子走查：最终主机 7 / B 7（旧草案会得 4）。
+- **OpId=(PeerId, LocalOpSeq)**：主机 `opLog` 去重并重发同一 `HpCommit`；客户端凭 OpId 移除 Pending。
+- **独立请求/提交通道**：`ClientHpOp` 主机定向请求（`SendToHost`，不广播——现有 `OnRemoteControl` 会先转发后处理）；主机验证/定序/应用后广播 `HpCommit`（带主机算好的 `ResultSections[]`）；另有 `HpReject`、`HpSnapshotRequest`、`HpSnapshot`；建议新 `NetMsg` 35–39。
+- **baseRev 冲突规则**：`==` 直接应用；`<` 时 Delta/Set 均可在主机权威状态上重基（`Rebased=1`，以 `HpCommit.ResultSections` 定稿）；`>`/目标消失/段越界/epoch 不匹配 → `HpReject`，客户端回滚重算。
+- **快照**：`HpEpoch` + 每怪 `HpRev[]` + 每 peer `PeerWatermark[]`；**HpRev 只门控 HP**，意图/特殊状态沿用原判据；Pending 是否已包含由 `PeerWatermark` 判定。
+- **主机内部缩放纳入 revision**：`HostInternalHpUpdate`（缩放/初始化/`SuppressHpEvents` 包住的写血）→ bump rev + `HpCommit{Internal}`；快照 HP 与 rev 同一一致性边界读取。
+- **ContentVersion 7 → 8**；`DICE_COOP_HPREV` 为**主机决定的会话级模式**（握手下发，禁止 A 开 B 关）。
+- **缺口恢复**：commitBuffer 有界 + 超时/超限 → `HpSnapshotRequest`。
+- **待评审问题**（§11）：Delta 重基语义边界、死亡/胜负副作用是否只认主机权威、per-peer 可靠有序假设、NetMsg 编号/是否复用 EnemyStateAction、主机自身乐观、快照与 commit 竞争、`OrderKey` 去留、快照请求风暴。
+- **测试计划**（§12）：Core 单测（Pending 状态机、OpId 去重、watermark、epoch、内部缩放 bump）+ 双开实机（r45 @#8 场景、并发 Set/Delta、回血、分段归零、死亡边界、抖动重连、回退开关）。
+
+### 39.2 已冻结决策（按 GPT r49 复审 §四）
+1. 每怪独立，键 `EncounterEpoch + EnemyId`；2. 乐观反馈 + Pending 重放，禁止直接覆盖；3. `ClientHpOp` 主机定向请求 → `HpCommit` 广播；5. `ContentVersion 8` 先要求双方一致；另：OpId、主机去重、`HpCommit` 带 `ResultSections[]`、快照 `HpRev` + `PeerWatermark`、缺口有限缓冲、内部写入纳入 revision、HpRev 只门控 HP。
+
+### 39.3 未改 / 限制
+- 代码 0 改动、挂点仍 173、zip 仍 r31、二进制仍 r48 `498923EE…`；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）均未动。
+- BattleScope 竞态未修（本设计稿是其协议化方向）；反制/Running-at-cleanup 仍为探针注入。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；下一步：评审 v2 §11 → 通过后新开独立分支 `sync/hp-revision` 做最小实现。
 
