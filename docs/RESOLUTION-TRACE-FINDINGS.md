@@ -1232,3 +1232,35 @@ r45 最终版（`...-20270102-2259-r45-final/`）@#8（A 本地 7/60 vs 对方 1
 - v3 仍为设计稿：§11 列 8 个待评审问题（`DamageIntent` 范围、`CheckDeath` 门控实现方式、`CheckWinOrLose` 门控与 `WinPrefix` 关系、reject 后表现回跳、`PeerIncarnation` 分配、`PeerWatermark` 数据量、主机 `authHp` 镜像、回退开关与 ContentVersion 8）；§12 测试计划含 Delta 重基分类与死亡门控用例。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；下一步：评审 v3 §11 → 通过后新开 `sync/hp-revision` 做最小实现。
 
+
+---
+
+# 第二十次记录（r52，2027-01-03）：HP revision 协议设计稿 v4（死亡状态机三状态拆分、CheckDeath 三层门控、WinPrefix 最终门控、表现分层）；只设计、不改代码
+
+**范围**：按 GPT 对 v3 的复审，r52 **不改任何代码、不新增挂点（仍 173 个）、不改同步行为、不动诊断主线和 `sync/enemysync-scaling-fix` 分支**；只把 `docs/HP-REVISION-PROTOCOL-DESIGN.md` 从 v3 修订为 v4。
+
+## 1. 死亡状态机拆分（GPT 复审「关键修订」）
+- `authorityHpDead[e]`：主机**最近权威状态**是否全段归零（`HpCommit.ResultSections` 全段 0 → true；>0 → false；权威快照/`HpSnapshot` 同）。
+- `deathReleased[e]`：是否**满足死亡放行条件并已启动本地死亡链**（不是仅凭一次全段 0 commit 置位）。
+- `deathCompleted[e]`：**本地死亡生命周期是否完成**（`DeathLogic` 已跑/`isDead=true`/`EnemyPerish` 完成；不依赖 `Destroy`）。
+- **放行条件**：`authorityHpDead && pending[e].Count == 0 && !deathReleased[e]` —— 有未终结 Pending 先等它们终结；若后续权威提交使 HP 恢复 >0 → 撤销待死亡、不启动死亡链。反例（GPT）：B 有未确认 Set 7、主机提交全段归零 → `authorityHpDead=true` 但 `deathReleased` 保持 false；Set 7 被接受后 HP>0，不会出现「已死对象收到非零 HP」。
+
+## 2. CheckDeath 三层门控（GPT 复审 §2）
+- 核实反编译源码的 `CheckDeath` override 盘点：`Character.CheckDeath`（virtual 空）→ `CharacterPlayer`（玩家，不走本协议）→ `CharacterEnemy.CheckDeath`（`new CommandEnemyDeath(this)`）；子类 **`EnemySkeleton.CheckDeath`**（仅 `_headState==NoHead` 才 `base.CheckDeath()`）、**`EnemyBlankLayer.CheckDeath`**（**直接 `new CommandEnemyDeath(this)`、不调 base**）、`SummonBase.CheckDeath`（private，独立体系）；另 `EnemyPigKing`/`EnemyScareCrow`/`EnemySuperGoose` 覆写 `DeathLogic`。→ **只 patch 基类 `CharacterEnemy.CheckDeath` 会漏掉 `EnemyBlankLayer` 这类不调 base 的派生类**。
+- v4 三层：**第一层**运行时反射盘点 `CharacterEnemy` 子类声明的 `CheckDeath` 并逐个 prefix（已知 `EnemySkeleton`/`EnemyBlankLayer`）；**第二层** `CommandEnemyDeath` 构造入口做最终门控（任何遗漏的 CheckDeath 也绕不过）；**第三层**以 `(EncounterEpoch, EnemyId)` 为键的死亡执行幂等（`deathReleased`/`deathCompleted`，多周期 `LogicTickEvent`/多 commit/重复快照只放行一次）。
+
+## 3. 胜利判定：WinPrefix 最终门控（GPT 复审 §3）
+- `WinPrefix`（`BattleAbort.cs` 233）作为**最终权威门控**；`CheckWinOrLose` 只负责避免过早反复发起 `CommandBattleOver(true)`；`CommandBattleOver(true)` 其他直接构造路径也须经过同一最终门控。
+- 放行两条件：**A. 权威 HP/有效敌人集合**——当前遭遇参与胜负判定的敌人主机已确认死亡（`authorityHpDead`）**或**主机明确确认不再属于当前有效敌人集合（逃离/移除/召唤物清理等非死亡离场以**主机确认的有效敌人集合**为准，**不机械要求每只怪 `authorityHpDead=true`**）；**B. 本地死亡生命周期**——已权威确认死亡的敌人本地 `deathCompleted`（**不依赖 `Destroy` 完成**，`EnemyDieStart` 延迟 1s；维护独立权威战斗结束状态），且无可能改变胜负的未终结 Pending。两条件都满足才放行。
+
+## 4. HpReject 后表现分层（GPT 复审 §4）
+- 接受 HP/血条一次**回跳**，不做不可逆表现回滚：普通受击反馈可播、Reject 不强制撤销；HP/血条静默恢复权威值；**纯视觉破段**可先播、不要求反向播放，**会触发游戏逻辑/移除能力/改变敌人生命周期**的破段副作用必须服从权威确认；死亡动画/死亡链/胜利结算乐观阶段**不允许启动**、无需撤销。
+
+## 5. DamageIntent（GPT 复审 §1）
+- 本期不实现；**不在 `ClientHpOp` 中加入尚未定义行为的 `DamageIntent` 枚举值**（仅文档保留扩展说明）。`Set` 可重基、`DeltaBatch` 旧 revision 一律 `HpReject(RebaseUnsafe)`。
+
+## 6. 未改 / 限制
+- 代码 0 改动、挂点仍 173、zip 仍 r31、二进制仍 r48 `498923EE…`；诊断线与 `sync/enemysync-scaling-fix`（HEAD `d879302`）均未动。
+- v4 仍为设计稿：§11 仅剩实现期验证项（`PeerWatermark` 数据量、主机 `authHp` 镜像边界、回退开关与 ContentVersion 8、`PeerIncarnation` 分配、CheckDeath override 运行时盘点、`deathCompleted` 判定点、`WinPrefix`/`CheckWinOrLose` 分工、Reject 后 `Damage` 展示）；§12 测试计划补死亡状态机用例。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；下一步：对 v4 死亡链状态机做短复审 → 通过后新开 `sync/hp-revision` 最小实现。
+
