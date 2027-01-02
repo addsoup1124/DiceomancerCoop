@@ -678,3 +678,66 @@ OperationScope #S44  (root=CommandCastCard(Strike), enc=5004#2)
 ## 结论
 - r40 完成 GPT 对 r39 复审的 P0/P1：async void 重叠被 `async_lease_ambiguous` 捕获且不猜（r40c/r40d 实证）；`Damage.DealDamage/AdjustDamage` 以显式调用点 + 栈 token 证明归属（`uniTask:Damage` A14/B12，`uniAmbiguous=0`）；`SubmitChangeRNumber` 经 choose-session 正确继承原操作 Scope（A6/6、B6/6，`choose_session_end why=submit_completed`）；`ApplyScalePayload` 二次 HP 广播的同步修复已验证（B 6 轮 `baseline_end hpProduced=0`）。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。下一步（r41）：把 `other`/UniTask 之外尚未识别的异步来源（如 `AdjustDamage` 的 idle 调用、asyncVoid 无上下文写入）继续收敛或明确保留 unscoped；补 P1 样本；把同步修复从诊断提交中拆出单独审阅/测试；在重叠实例身份上承认诊断能力边界（或探索可注入 `__instance` 的替代方案，如 `AsyncVoidMethodBuilder.Start` 泛型方法包装）。
+
+---
+
+# 第九次诊断（r41，2027-01-02 21:01–21:12）：UniTask 真实终态、choose-session 仅由 Submit 结束、来源优先级统一、FillSections 兜底
+
+**目的**：按 GPT 对 r40 的复审，只修生命周期与优先级边界，不扩大挂点数量：① UniTask Lease 生命周期（r40 的 `cmd_terminal` 提前清理 + `Scope==null` 无法回收）；② choose-session 只允许 SubmitChangeRNumber 的 Lease 结束；③ `CurrentScopeForUniStart` 的来源优先级与 `CurrentScopeForHp` 统一；④ `ScaleSections` 的 `FillSections` 回退分支纳入抑制。仍只诊断（同步修复仅补齐 r40 已引入的兜底范围）。
+**最终构建**：插件 `C5F4ACF70F9335C8EE015DF1006E563A4970EBFECFDB375596360C66C286266D`（922,112 B；**173 个挂点** = r40 的 167 + `AsyncUniTaskMethodBuilder` 的 `SetResult/SetException` 2 + 两个封闭泛型 `AsyncUniTaskMethodBuilder<int>` / `<Damage.DamageResult>` 各 2）；Core `FB98BE83…` 未变；79 tests passed。
+**运行**：A 21:07:09 / B 21:07:25 启动、21:11:59 关闭（约 4.8 分钟，A/B 各 5 场胜利）；归档 `build/incoming/fullauto-0.4.6.36-20270102-2107-r41-final/`（`A-host.log` 2,479,011 B SHA `A2864D85…`；`B-client.log` 2,475,371 B SHA `59E55A68…`）。
+**前期试验**：`445B9AA0…`（921,600 B，只挂非泛型 builder）归档 `...-20270102-2101-r41-first/`（A 1,134,805 B / B 1,081,667 B）——`DealDamage` 终态已命中，`AdjustDamage` 未命中（返回 `UniTask<int>` 走泛型 builder）；`5F1840D3…`（922,112 B，对开放泛型 `AsyncUniTaskMethodBuilder<T>` 直接 Patch 报 `ArgumentNullException`）未单独归档；最终 `C5F4ACF7…` 改为对封闭构造逐个挂。
+**环境**：同 r40（`DICE_COOP_AUTO=force`、`DICE_COOP_AUTOSTART=1`、`DICE_COOP_AUTOLINK=1`、`DICE_COOP_AUTO_TRAVEL_CLIENT=1`、`DICE_COOP_PLAY=2`、`DICE_COOP_ALLOW_DIRECT=1`、`DICE_COOP_RESOLUTION_TRACE=1`）；SAVE_TAG R41A..R41F；A 跑前 LAN、跑完已还原 Steam/GameAppId；无残留进程。
+
+## r41 实现
+
+1. **UniTask Lease 真实终态**（`ResolutionTrace.Scope.cs` 的 `UniLease.SmType`、`OnUniTaskCompleted`、`NoteUniLeaseBegin(kind, token, smType)`；`ResolutionTrace.cs` 的 `UniTaskSetResultPrefix/UniTaskSetExceptionPrefix/OnUniTaskBuilderTerminal`）：
+   - 调用点 `DamageCallPrefix` 通过 `AsyncStateMachineAttribute`（回退：按 `<Method>d__` 前缀找嵌套类型）取得状态机类型，记入 `UniLease.SmType`。
+   - 终态钩子：`AsyncUniTaskMethodBuilder.SetResult()/SetException(Exception)` 与**封闭泛型** `AsyncUniTaskMethodBuilder<int>.SetResult(int)`、`AsyncUniTaskMethodBuilder<Damage.DamageResult>.SetResult(DamageResult)` 及其 `SetException`，共 6 个前缀（开放泛型定义不能直接 Patch —— 实测 `ArgumentNullException`，必须 `MakeGenericType` 后逐个挂）。
+   - `OnUniTaskBuilderTerminal` 从调用栈取最内层的 `<DealDamage>d__ / <AdjustDamage>d__` token 映射到存活 Lease 的 `SmType`，调 `OnUniTaskCompleted(smType, why)`：按类型记 `_uniCompletionDebt`，欠账 == 存活数时批量收尾（`unilease_end … why=unilease_terminal:completed match=batch_all_done|unique`）。
+   - **删除了 `cmd_terminal` 处的 `CloseUniLeasesForScope` 调用**（r40 的提前清理）；`CloseUniLeasesForScope` 只在 `TeardownClosedScope`（Scope 冻结）时兜底（`fallback=1`）。`Scope==null` 的 idle Lease 同样由真实终态释放（不再只能靠 cmd_terminal）。
+2. **choose-session 仅由 Submit 结束**（`AsyncLease.EndsChooseSession`、`IsStateMachineOf`）：
+   - 只有 `RollNumberManager` 的 `SubmitChangeRNumber` 状态机（按「声明类型名 + 方法名」识别，去掉 `d__61` 编号依赖）才置 `EndsChooseSession=true` 并携带 `ChooseSessionId`；`CloseAsyncLease` 仅在 `EndsChooseSession && ChooseSessionId == _chooseSessionId && _chooseSessionActive` 时 `NoteChooseSessionEnd("submit_completed:…")`。
+   - 其它 async void 即使在 session 活跃期间启动并更早完成，也不会结束 session（r40 的潜在误关已消除）。
+3. **来源优先级统一**（`CurrentScopeForUniStart`）：先 `StackHint()` → `ClassifyOrigin`，`remoteControl` 立即返回 null（不继承 async/Trigger/命令）；之后才按 async 栈 → Trigger 栈 → 已识别命令链继承，与 `CurrentScopeForHp` 的顺序一致。
+4. **同步修复补齐**（`EnemySync.cs` `ScaleSections`）：`needSuppress = !HpEventsSuppressed; if (needSuppress) SuppressHpEvents(true);` **前移到方法开头**，`try { if (before == null || oldMax <= 0) { FillSections(enemy, newMax); return; } … } finally { if (needSuppress) SuppressHpEvents(false); }` —— `FillSections` 回退分支现在也被抑制包裹；`_hpSeen` 仍在写入成功后更新。
+
+## 实测（r41 最终 `C5F4ACF7…`）
+
+| 事件/指标 | A(host) | B(client) |
+|---|---|---|
+| execute_start / finish_complete / finish_cancelled / win | 37 / 34 / 3 / 5 | 42 / 39 / 2 / 5 |
+| scope_begin / scope_close_ready | 181 / 178 | 204 / 201 |
+| 末尾未关闭 | `#S1/#S2/#S3`（3 个 unknown 菜单） | 同左 |
+| scope_close_blocked | 18（`pendingAsyncVoid×15` + `unknownTerminal×3`） | 23（`pendingAsyncVoid×20` + `unknownTerminal×3`） |
+| async_void_begin / end | 207 / 207 | 183 / 182（关闭时 1 个 pending） |
+| async_lease_ambiguous | 321 | 185 |
+| unilease_begin / end | 90 / 90 | 46 / 46 |
+| unilease_completion | 90（`<DealDamage>d__1` 58、`<AdjustDamage>d__4` 32） | 46（23 / 23） |
+| `unilease_end` 原因 | **全部 `unilease_terminal:completed`（90/90）**，`scope_closed` 兜底 0 | **全部 `unilease_terminal:completed`（46/46）**，兜底 0 |
+| `unilease_completion` 的 `liveSameType` | 全部 =1（`uniPeak=1、uniOverlapEvents=0、uniDebtTypes=0`） | 全部 =1（同左） |
+| `unilease_end` 非 terminal 计数 | 0 | 0 |
+| choose_session_begin / end | 9 / 9（全部 `submit_completed:completed`） | 9 / 9（全部 `submit_completed:completed`） |
+| `SubmitChangeRNumber` Lease 的 scope | 全部 `#S…`（`chooseSession#C…`） | 全部 `#S…` |
+| hp_writer_open origin | `uniTask:Damage` 61、`asyncVoid` 10 | `uniTask:Damage` 40、`asyncVoid` 15 |
+| unscoped_shared_write | **0** | **0** |
+| baseline_end（B 难度包） | 0 | 6 轮，全部 `hpProduced=0 hpSent=0 writersOpened=0 activeWriters=0 pendingHpSend=0` |
+| 异常（unilease_error / unilease_end_unmatched / choose_session_error / async_void_error/exception） | 0 | 0 |
+| 状态不一致 / 分叉 | 2 / 1（见下，非 r41 引入） | 0 / 0 |
+
+- **UniTask 生命周期闭合**：`unilease_begin` 与 `unilease_end` 数量相等，且释放原因全部是真实终态（`unilease_terminal:completed`），`scope_closed` 兜底为 0；`DealDamage` 与 `AdjustDamage` 两类状态机都被 `AsyncUniTaskMethodBuilder` 的 `SetResult` 捕获（含 `AdjustDamage` 的 idle 调用，它们同样在终态被释放，不再残留造成 token 冲突）。`uniAmbiguous=0`。
+- **r40 的两个结构性缺陷已消除**：① `cmd_terminal` 不再提前清理同一 Scope 里仍在执行的其它 Damage UniTask（只在 Scope 冻结时兜底）；② `Scope==null` 的 Lease 现在通过真实终态回收（不再依赖 cmd_terminal 的 Scope 过滤）。
+- **未直接压测的两项**（GPT 建议的专项）：本轮 `uniPeak=1、uniOverlapEvents=0`，**同 Scope 两条 Damage 链并发**与**同类型多 Lease 欠账批量**在 r41 样本中未出现（`liveSameType` 全为 1），所以"先完成一条不影响另一条"与"多 Lease 欠账批量收尾"只由代码结构与 r40 的 async void 欠账模型类比支持，**没有实机样本**。r41 也**没有**人为构造 `before==null` 的 `FillSections` 分支样本；该分支的抑制是代码审查结论（抑制前移覆盖了 return）。
+- **A 的 @#31/#32 不一致与分叉不是 r41 引入**：`[21:09:46.940] [敌人] 忽略 P1 的血量设置（他在另一场战斗里）` → `[21:09:48.896] 同场座位变化（0,1）→ 下一轮重发敌人全量` → A 本地 `75/75` vs B `54/75`（B 已把自己那侧打到 54/75）。属 r28–r31 已记录的 `BattleScope` 同场心跳滞后/跨场忽略残余；B 侧 0 不一致。r41 的诊断改动均为只读，同步改动仅涉及 `ScaleSections` 的抑制范围（不影响该路径）。
+- 末尾 B 有 1 个 `async_void` pending（`NumberPopOff` 类，Scope=unscoped，不阻塞 Scope）；A/B 其余 `pendingAsyncVoid` 拦截均由 `async_void_end` 正常释放（`closedByAsyncVoidEnd` 与 blocked 数一致）。
+
+## 残留 / 未覆盖
+- 未直接验证：同 Scope 两条 Damage 链并发、UniTask 同类型多 Lease 欠账批量、`FillSections`（`before==null`）分支、`SetException` 路径（`unilease_completion` 全部 `why=completed`）。
+- `EnemyPhaseScope` 仍仅 `Layer` 标签；Running-at-cleanup、反制、GameOver 清队、真正嵌套帧、Spawn/AutoPlay、遗物→Trigger→孙命令、>20s 未关帧、`skipped_invalid`、Trigger 异常路径未覆盖；`ChooseSession` 假设单层。
+- 重叠 async void 仍无实例身份（fail-closed + 完成欠账）；`async_lease_ambiguous` A 321 / B 185。
+- 同步修复（r40 引入的 `SuppressHpEvents` + `_hpSeen` 时机 + r41 的 `FillSections` 兜底）仍与诊断在同一构建/提交中；建议后续拆出单独提交与回归测试。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**。
+
+## 结论
+- r41 完成 GPT 对 r40 复审的 P0/P1：UniTask Lease 改为真实终态追踪（`SetResult/SetException`，`unilease_terminal` 90/90 与 46/46，兜底 0，`cmd_terminal` 提前清理已删除）；choose-session 仅由 SubmitChangeRNumber 的 Lease 结束（`EndsChooseSession`，状态机按类型名+方法名识别，不再依赖 `d__61`）；`CurrentScopeForUniStart` 来源优先级与 `CurrentScopeForHp` 统一；`ScaleSections` 的 `FillSections` 回退分支纳入抑制。
+- 下一步 r42：补 GPT 点名的两个 UniTask 专项样本（同 Scope 并发两条 Damage 链；idle AdjustDamage 后再 scoped 调用），补 P1 覆盖（Running-at-cleanup、反制、GameOver 等），并继续把同步修复拆出独立提交。

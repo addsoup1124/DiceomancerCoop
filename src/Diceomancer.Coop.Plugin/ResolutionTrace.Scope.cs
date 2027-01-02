@@ -112,6 +112,8 @@ namespace Diceomancer.Coop.Plugin
             public string Owner = "-";
             public string Kind = "asyncVoid";
             public int ChooseSessionId = -1;
+            /// <summary>r41：只有 SubmitChangeRNumber 的 Lease 才允许结束 choose-session（其它 async void 即使 session 期间启动也不能结束它）。</summary>
+            public bool EndsChooseSession;
             /// <summary>r40：重叠时压栈的占位帧（Scope=null，绝不用于归属）。</summary>
             public bool Ambiguous;
         }
@@ -127,7 +129,17 @@ namespace Diceomancer.Coop.Plugin
             public string EndWhy = "-";
             /// <summary>r40：调用栈里必须出现这个标记（如 "&lt;DealDamage&gt;d__"）才按本 Lease 归属 —— 证明写入确实来自该 UniTask 链。</summary>
             public string MatchToken = "";
+            /// <summary>r41：该 UniTask 状态机类型（从方法上取 AsyncStateMachineAttribute），终态按类型 + 欠账收尾。</summary>
+            public Type SmType;
+            /// <summary>r41：是否已由 AsyncUniTaskMethodBuilder.SetResult/SetException 记过完成欠账（避免重复计）。</summary>
+            public bool CompletionSeen;
         }
+
+        /// <summary>r41：UniTask 显式 Lease 的真实终态追踪 —— AsyncUniTaskMethodBuilder(.&lt;T&gt;).SetResult/SetException 前缀。
+        /// 完成事件只能按状态机类型识别（类型级挂点、无 __instance）；同类型多 Lease 用欠账模型批量收尾，不猜实例。</summary>
+        private static readonly Dictionary<Type, int> _uniCompletionDebt = new Dictionary<Type, int>();
+        private static readonly Dictionary<Type, int> _uniPeakByType = new Dictionary<Type, int>();
+        private static int _uniOverlapEvents, _uniPeakOverall, _uniAmbiguousCompletions;
 
         // r39：EncounterBaseline 影子上下文（显式进入；目前只有 EnemySync.ApplyScalePayload —— 难度缩放/开战准备）。
         // 它不是 OperationScope：HP 写入归属 baseline 计数，不计入任何命令/Trigger 的 Scope，也不是 unscoped。
@@ -474,6 +486,22 @@ namespace Diceomancer.Coop.Plugin
             catch { return int.MinValue; }
         }
 
+        /// <summary>r41：按「声明类型名 + 方法名」识别编译器生成的状态机（忽略 &lt;Method&gt;d__NN 的编号），不依赖 d__61 这类易变编号。</summary>
+        private static bool IsStateMachineOf(Type t, string declaringTypeName, string methodName)
+        {
+            try
+            {
+                if (t == null || t.DeclaringType == null) return false;
+                if (!string.Equals(t.DeclaringType.Name, declaringTypeName, StringComparison.Ordinal)) return false;
+                string n = t.Name ?? "";
+                // 形如 "<SubmitChangeRNumber>d__61"：去掉尖括号与 d__NN 后缀
+                int lt = n.IndexOf('<'), gt = n.IndexOf('>');
+                if (lt == 0 && gt > 1) return string.Equals(n.Substring(1, gt - 1), methodName, StringComparison.Ordinal);
+                return string.Equals(n, methodName, StringComparison.Ordinal);
+            }
+            catch { return false; }
+        }
+
         private static string DescribeAsyncSm(Type t)
         {
             try
@@ -511,14 +539,20 @@ namespace Diceomancer.Coop.Plugin
         {
             OpScope scope;
             string origin;
-            if (string.Equals(DescribeAsyncSm(t), "RollNumberManager/<SubmitChangeRNumber>d__61", StringComparison.Ordinal))
+            // r41：稳定的状态机识别 —— 用「声明类型名 + 方法名（去掉编译器生成的 d__NN 后缀）」匹配，
+            // 不再依赖 "RollNumberManager/<SubmitChangeRNumber>d__61" 这类带编号的字符串。
+            bool isSubmit = IsStateMachineOf(t, "RollNumberManager", "SubmitChangeRNumber");
+            if (isSubmit)
                 scope = CurrentScopeForSubmitChangeRNumber(out origin);
             else
                 scope = CurrentScopeForAsyncVoidStart(out origin);
             var lease = new AsyncLease
             {
                 Id = ++_nextAsyncId, SmType = t, SmName = DescribeAsyncSm(t), Scope = scope, StartedAt = CoopClock.Seconds,
-                Owner = "callsite", Kind = "asyncVoid", ChooseSessionId = _chooseSessionActive ? _chooseSessionId : -1
+                Owner = "callsite", Kind = "asyncVoid",
+                // r41：只有 SubmitChangeRNumber 的 Lease 才携带并结束 choose-session；其它 async void 不结束它。
+                EndsChooseSession = isSubmit && _chooseSessionActive,
+                ChooseSessionId = (isSubmit && _chooseSessionActive) ? _chooseSessionId : -1
             };
             List<AsyncLease> list;
             if (!_asyncPendingByType.TryGetValue(t, out list)) { list = new List<AsyncLease>(); _asyncPendingByType[t] = list; }
@@ -550,8 +584,9 @@ namespace Diceomancer.Coop.Plugin
                 if (list.Count == 0) _asyncPendingByType.Remove(lease.SmType);
             }
             OpScope s = lease.Scope;
-            // r40：SubmitChangeRNumber 的 Lease 结束 → 关闭它所属的 choose-session（session 的终点是选数提交完成）。
-            if (lease.ChooseSessionId >= 0 && lease.ChooseSessionId == _chooseSessionId && _chooseSessionActive)
+            // r41：只有 SubmitChangeRNumber 的 Lease（EndsChooseSession）结束才关闭 choose-session；
+            // 其它 async void 即使在 session 期间启动并更早完成，也不会结束 session。
+            if (lease.EndsChooseSession && lease.ChooseSessionId >= 0 && lease.ChooseSessionId == _chooseSessionId && _chooseSessionActive)
                 NoteChooseSessionEnd("submit_completed:" + why);
             if (s != null)
             {
@@ -727,6 +762,16 @@ namespace Diceomancer.Coop.Plugin
         private static OpScope CurrentScopeForUniStart(out string origin)
         {
             origin = "none";
+            // r41：与 CurrentScopeForHp 统一来源优先级 —— 先分类并排除 remoteControl，再允许继承 async / Trigger / 本地命令链。
+            string hint = "";
+            string o = "none";
+            try
+            {
+                hint = StackHint();
+                o = ClassifyOrigin(hint);
+                if (string.Equals(o, "remoteControl", StringComparison.Ordinal)) { origin = "remoteControl"; return null; }
+            }
+            catch { }
             for (int i = _asyncStack.Count - 1; i >= 0; i--)
             {
                 var a = _asyncStack[i];
@@ -739,9 +784,6 @@ namespace Diceomancer.Coop.Plugin
             }
             try
             {
-                string hint = StackHint();
-                string o = ClassifyOrigin(hint);
-                if (string.Equals(o, "remoteControl", StringComparison.Ordinal)) { origin = "remoteControl"; return null; }
                 var exec = ExecutingCommand(HandlerInstance());
                 if (exec != null)
                 {
@@ -755,24 +797,79 @@ namespace Diceomancer.Coop.Plugin
             return null;
         }
 
-        /// <summary>r40：UniTask 显式调用点 Lease 登记。返回 Lease ID 供释放（0=未登记）。</summary>
-        internal static int NoteUniLeaseBegin(string kind, string matchToken)
+        /// <summary>r41：UniTask 显式调用点 Lease 登记。返回 Lease ID（0=未登记）。smType = 该 async 方法的状态机类型。</summary>
+        internal static int NoteUniLeaseBegin(string kind, string matchToken, Type smType)
         {
             if (!_enabled) return 0;
             try
             {
                 string origin;
                 OpScope scope = CurrentScopeForUniStart(out origin);
-                var l = new UniLease { Id = ++_nextUniId, Kind = kind ?? "?", Scope = scope, StartedAt = CoopClock.Seconds, MatchToken = matchToken ?? "" };
+                var l = new UniLease { Id = ++_nextUniId, Kind = kind ?? "?", Scope = scope, StartedAt = CoopClock.Seconds, MatchToken = matchToken ?? "", SmType = smType };
                 _uniLeases.Add(l);
                 _uniLeaseBeginCount++;
+                int live = UniLiveCountOf(smType);
+                if (live > _uniPeakOverall) _uniPeakOverall = live;
+                int peak; _uniPeakByType.TryGetValue(smType, out peak); if (live > peak) _uniPeakByType[smType] = live;
+                if (live > 1) _uniOverlapEvents++;
                 Emit("unilease_begin", -1, -1,
-                    "ul=#U" + l.Id + " kind=" + l.Kind + " token=" + l.MatchToken + " scope=" + (scope != null ? ScopeTag(scope.Id) : "unscoped") +
+                    "ul=#U" + l.Id + " kind=" + l.Kind + " token=" + l.MatchToken + " sm=" + (smType != null ? smType.Name : "?") +
+                    " scope=" + (scope != null ? ScopeTag(scope.Id) : "unscoped") +
                     " startOrigin=" + origin + " exec=" + DescribeCommand(ExecutingCommand(HandlerInstance())) +
-                    " activeUniLeases=" + _uniLeases.Count + " note=UniTask 显式调用点登记（仅 Damage 两处，非全量状态机挂载；归属时需栈中出现 token）");
+                    " activeUniLeases=" + _uniLeases.Count + " liveSameType=" + live +
+                    " note=UniTask 显式调用点登记（仅 Damage 两处；归属时需栈中出现 token；终态由 AsyncUniTaskMethodBuilder.SetResult/SetException 追踪）");
                 return l.Id;
             }
             catch { return 0; }
+        }
+
+        private static int UniLiveCountOf(Type smType)
+        {
+            if (smType == null) return 0;
+            int n = 0;
+            for (int i = 0; i < _uniLeases.Count; i++)
+            {
+                var l = _uniLeases[i];
+                if (l != null && !l.Ended && l.SmType == smType) n++;
+            }
+            return n;
+        }
+
+        /// <summary>r41：AsyncUniTaskMethodBuilder.SetResult/SetException 前缀 —— 按状态机类型记完成欠账；
+        /// 欠账 == 存活数时批量收尾（同类型多 Lease 时无法判实例，不猜）。</summary>
+        internal static void OnUniTaskCompleted(Type smType, string why)
+        {
+            if (!_enabled || smType == null) return;
+            try
+            {
+                int live = UniLiveCountOf(smType);
+                if (live <= 0) return;
+                int debt;
+                _uniCompletionDebt.TryGetValue(smType, out debt);
+                debt++;
+                _uniCompletionDebt[smType] = debt;
+                Emit("unilease_completion", -1, -1,
+                    "sm=" + smType.Name + " why=" + why + " liveSameType=" + live + " completionDebt=" + debt +
+                    (live > 1 ? " (同类型多 Lease，无法判定实例；欠账满额才批量收尾)" : ""));
+                if (debt < live) return;
+                // 全部完成：批量关闭该类型所有存活 Lease
+                var copy = new List<UniLease>();
+                for (int i = 0; i < _uniLeases.Count; i++) { var l = _uniLeases[i]; if (l != null && !l.Ended && l.SmType == smType) copy.Add(l); }
+                for (int i = 0; i < copy.Count; i++)
+                {
+                    var l = copy[i];
+                    l.Ended = true;
+                    l.EndWhy = "unilease_terminal:" + why;
+                    _uniLeases.Remove(l);
+                    _uniLeaseEndCount++;
+                    Emit("unilease_end", -1, -1,
+                        "ul=#U" + l.Id + " kind=" + l.Kind + " scope=" + (l.Scope != null ? ScopeTag(l.Scope.Id) : "unscoped") +
+                        " why=" + l.EndWhy + " dur=" + (CoopClock.Seconds - l.StartedAt).ToString("0.000") +
+                        " activeUniLeases=" + _uniLeases.Count + " match=" + (copy.Count > 1 ? "batch_all_done" : "unique"));
+                }
+                _uniCompletionDebt.Remove(smType);
+            }
+            catch { }
         }
 
         internal static void NoteUniLeaseEnd(int leaseId, string why)
@@ -837,7 +934,8 @@ namespace Diceomancer.Coop.Plugin
             return hit;
         }
 
-        /// <summary>r40：命令终态时释放该 Scope 名下仍挂着的 UniTask Lease（Damage 链在命令结束前早已返回；晚释放只影响日志时点，不影响归属）。</summary>
+        /// <summary>r41：兜底清理 —— 仅在 Scope 冻结（TeardownClosedScope）时调用，用于回收任何未收到终态的 UniTask Lease；
+        /// 不再在单个命令终态（cmd_terminal）时调用：同一 Scope 内其它仍在执行的 Damage UniTask 不能被提前移除。</summary>
         private static void CloseUniLeasesForScope(OpScope s, string why)
         {
             if (s == null || _uniLeases.Count == 0) return;
@@ -852,7 +950,7 @@ namespace Diceomancer.Coop.Plugin
                 _uniLeaseEndCount++;
                 Emit("unilease_end", -1, -1,
                     "ul=#U" + l.Id + " kind=" + l.Kind + " scope=" + ScopeTag(s.Id) + " why=" + why +
-                    " dur=" + (CoopClock.Seconds - l.StartedAt).ToString("0.000") + " activeUniLeases=" + _uniLeases.Count);
+                    " dur=" + (CoopClock.Seconds - l.StartedAt).ToString("0.000") + " activeUniLeases=" + _uniLeases.Count + " fallback=1");
             }
         }
 
@@ -866,7 +964,26 @@ namespace Diceomancer.Coop.Plugin
                 string kind = decl + "." + __originalMethod.Name;
                 // 状态机嵌套类型名形如 "<DealDamage>d__1" / "<AdjustDamage>d__4"；栈里出现 "<DealDamage>d__" 即证明在该 UniTask 链内。
                 string token = "<" + __originalMethod.Name + ">d__";
-                NoteUniLeaseBegin(kind, token);
+                // r41：取该方法的状态机类型（AsyncStateMachineAttribute），用于 SetResult/SetException 终态按类型收尾。
+                Type smType = null;
+                try
+                {
+                    var attrs = __originalMethod.GetCustomAttributes(typeof(System.Runtime.CompilerServices.AsyncStateMachineAttribute), false);
+                    if (attrs != null && attrs.Length > 0)
+                        smType = ((System.Runtime.CompilerServices.AsyncStateMachineAttribute)attrs[0]).StateMachineType;
+                }
+                catch { }
+                if (smType == null)
+                {
+                    try
+                    {
+                        string nm = "<" + __originalMethod.Name + ">d__";
+                        foreach (var nt in __originalMethod.DeclaringType.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+                            if (nt.Name != null && nt.Name.StartsWith(nm, StringComparison.Ordinal)) { smType = nt; break; }
+                    }
+                    catch { }
+                }
+                NoteUniLeaseBegin(kind, token, smType);
             }
             catch (Exception ex) { Emit("unilease_error", -1, -1, "phase=damagePrefix " + ex.Message); }
         }
@@ -1436,8 +1553,8 @@ namespace Diceomancer.Coop.Plugin
                 if (wasRoot) s.RootCompleted = true;
                 // r38：已无任何在途命令时，Scope 不再需要根对象引用（也包括被 unknown 阻塞、永不 close_ready 的 Scope）。
                 if (s.PendingCommands <= 0 && s.Live.Count == 0) s.RootObj = null;
-                // r40：该 Scope 名下的 UniTask Lease 在该命令结束（或其后代全部结束）时释放。
-                CloseUniLeasesForScope(s, "cmd_terminal:" + reason);
+                // r41：不再在单个命令终态时清理 UniTask Lease（同一 Scope 内其它仍在执行的 Damage UniTask 会被提前移除）；
+                // UniTask Lease 由 AsyncUniTaskMethodBuilder.SetResult/SetException 的真实终态收尾，Scope 冻结时兜底。
 
                 Emit("cmd_terminal", -1, -1,
                     "type=" + reg.Type + " scope=" + ScopeTag(s.Id) + " reason=" + reason + " parent=" + reg.ParentKind +
@@ -1578,7 +1695,9 @@ namespace Diceomancer.Coop.Plugin
                    " trigStack=" + _triggerStack.Count + " asyncStack=" + _asyncStack.Count + " asyncLeases=" + CountAsyncLeases() +
                    " asyncPeak=" + _asyncPeakOverall + " asyncOverlapEvents=" + _asyncOverlapEvents + " asyncAmbiguous=" + _asyncAmbiguousCount +
                    " uniLeases=" + _uniLeases.Count + " uniBegin=" + _uniLeaseBeginCount + " uniEnd=" + _uniLeaseEndCount +
-                   " uniAmbiguous=" + _uniLeaseAmbiguous + " chooseSession=" + (_chooseSessionActive ? "#C" + _chooseSessionId : "-") +
+                   " uniAmbiguous=" + _uniLeaseAmbiguous + " uniPeak=" + _uniPeakOverall + " uniOverlapEvents=" + _uniOverlapEvents +
+                   " uniDebtTypes=" + _uniCompletionDebt.Count +
+                   " chooseSession=" + (_chooseSessionActive ? "#C" + _chooseSessionId : "-") +
                    " baselineStack=" + _baselineStack.Count + " writers=" + _writers.Count + " hpScopes=" + _hpEventScope.Count +
                    " hpBaselines=" + _hpEventBaseline.Count +
                    " liveScopes=" + _liveScopes.Count + " closedScopes=" + _closedScopes.Count + " openFrames=" + _open.Count +

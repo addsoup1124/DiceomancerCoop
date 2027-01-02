@@ -3528,17 +3528,16 @@ namespace Diceomancer.Coop.Plugin
         {
             var sections = HealthSectionsOf(enemy);
             if (sections == null || sections.Count == 0) return;
-            if (before == null || oldMax <= 0) { FillSections(enemy, newMax); return; }
 
-            // r40 同步修复：缩放写段期间抑制 HP 事件（调用方 ApplyScalePayload 已 SuppressHpEvents(true)；
-            // 这里再兜底一次，覆盖 ScaleNewEnemiesCore 等其它调用点）。_hpSeen 只在写入成功后更新，
-            // 不提前登记（写入失败时不能留下"本机已是新值"的错误缓存）。
+            // r41：兜底抑制前移 —— 覆盖 before==null / oldMax<=0 的 FillSections 回退分支
+            // （该分支原先在 Suppress 之前 return，若由无外层抑制的 ScaleNewEnemiesCore 进入，FillSections 写入仍会触发 HP 广播）。
             bool needSuppress = !HpEventsSuppressed;
             if (needSuppress) SuppressHpEvents(true);
-            int enemyId = -1;
-            try { enemyId = BattleIdOf(enemy); } catch { }
             try
             {
+                if (before == null || oldMax <= 0) { FillSections(enemy, newMax); return; }
+                int enemyId = -1;
+                try { enemyId = BattleIdOf(enemy); } catch { }
                 int acc = 0;
                 for (int i = 0; i < sections.Count; i++)
                 {

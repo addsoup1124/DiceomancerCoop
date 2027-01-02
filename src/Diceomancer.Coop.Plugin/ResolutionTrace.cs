@@ -487,12 +487,94 @@ namespace Diceomancer.Coop.Plugin
                 }
                 catch (Exception cex) { uniErr += "ChooseSession:" + cex.GetType().Name + ":" + cex.Message; }
 
+                // r41：AsyncUniTaskMethodBuilder(.SetResult/SetException) 前缀 —— UniTask 显式 Lease 的真实终态追踪（类型级，按状态机类型欠账收尾）。
+                // 只关心 Damage.DealDamage / AdjustDamage 两个状态机的完成；其它 UniTask 的完成事件在 OnUniTaskCompleted 里因 live<=0 直接忽略。
+                int uniTerminalPatched = 0; string uniTerminalErr = "";
+                try
+                {
+                    Type uBuilder = null;
+                    Type uBuilderG = null;
+                    foreach (var asmRef in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        try
+                        {
+                            if (asmRef == null) continue;
+                            var n = asmRef.GetName() != null ? asmRef.GetName().Name : "";
+                            if (!string.Equals(n, "UniTask", StringComparison.OrdinalIgnoreCase)) continue;
+                            uBuilder = asmRef.GetType("Cysharp.Threading.Tasks.CompilerServices.AsyncUniTaskMethodBuilder", false);
+                            uBuilderG = asmRef.GetType("Cysharp.Threading.Tasks.CompilerServices.AsyncUniTaskMethodBuilder`1", false);
+                            if (uBuilder != null) break;
+                        }
+                        catch { }
+                    }
+                    if (uBuilder != null)
+                    {
+                        var setRes = uBuilder.GetMethod("SetResult", Any, null, Type.EmptyTypes, null);
+                        if (setRes != null)
+                        {
+                            try
+                            {
+                                harmony.Patch(setRes, prefix: new HarmonyMethod(hook(nameof(UniTaskSetResultPrefix))));
+                                patched++; uniTerminalPatched++;
+                            }
+                            catch (Exception tex) { uniTerminalErr += "SetResult:" + tex.GetType().Name + ":" + tex.Message + " | "; }
+                        }
+                        var setExc = uBuilder.GetMethod("SetException", Any, null, new[] { typeof(Exception) }, null);
+                        if (setExc != null)
+                        {
+                            try
+                            {
+                                harmony.Patch(setExc, prefix: new HarmonyMethod(hook(nameof(UniTaskSetExceptionPrefix))));
+                                patched++; uniTerminalPatched++;
+                            }
+                            catch (Exception tex) { uniTerminalErr += "SetException:" + tex.GetType().Name + ":" + tex.Message + " | "; }
+                        }
+                    }
+                    else uniTerminalErr += "AsyncUniTaskMethodBuilder:missing | ";
+                    // r41：泛型 builder（UniTask<T>，如 AdjustDamage 返回 UniTask<int>）的 SetResult(T)/SetException 也要挂。
+                    // 开放泛型定义不能直接 harmony.Patch（ArgumentNullException），必须对**封闭构造**逐个挂：
+                    // 本轮只需要两个已确认的返回类型：UniTask<int>（AdjustDamage）与 UniTask<Damage.DamageResult>（DealDamage，实际返回类型是 UniTask<DamageResult>）。
+                    if (uBuilderG != null)
+                    {
+                        Type[] closedArgs = new[]
+                        {
+                            typeof(int),
+                            asm.GetType("Combat.Damage+DamageResult", false),
+                        };
+                        int gOk = 0;
+                        foreach (var argT in closedArgs)
+                        {
+                            if (argT == null) continue;
+                            try
+                            {
+                                var closed = uBuilderG.MakeGenericType(argT);
+                                var gRes = closed.GetMethod("SetResult", Any, null, new[] { argT }, null);
+                                if (gRes != null)
+                                {
+                                    harmony.Patch(gRes, prefix: new HarmonyMethod(hook(nameof(UniTaskSetResultPrefix))));
+                                    patched++; uniTerminalPatched++; gOk++;
+                                }
+                                var gExc = closed.GetMethod("SetException", Any, null, new[] { typeof(Exception) }, null);
+                                if (gExc != null)
+                                {
+                                    harmony.Patch(gExc, prefix: new HarmonyMethod(hook(nameof(UniTaskSetExceptionPrefix))));
+                                    patched++; uniTerminalPatched++; gOk++;
+                                }
+                            }
+                            catch (Exception tex) { uniTerminalErr += "GenericBuilder<" + argT.Name + ">:" + tex.GetType().Name + ":" + tex.Message + " | "; }
+                        }
+                        if (gOk == 0) uniTerminalErr += "GenericBuilder:noClosedPatched | ";
+                    }
+                    else uniTerminalErr += "AsyncUniTaskMethodBuilder<T>:missing | ";
+                }
+                catch (Exception tex) { uniTerminalErr += tex.GetType().Name + ":" + tex.Message; }
+
                 var bmT = asm.GetType("Combat.BattleWorld.BattleManager", false);
                 var winM = bmT?.GetMethod("Win", Any, null, Type.EmptyTypes, null);
                 if (winM != null) { harmony.Patch(winM, prefix: new HarmonyMethod(hook(nameof(WinPrefix)))); patched++; }
 
                 _enabled = patched > 0;
-                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r40 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "，UniTask调用点=" + uniPatched + "，chooseSession=" + choosePatched + "）" + (uniErr.Length > 0 ? " uniErr=" + uniErr : "") + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
+                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r41 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "，UniTask调用点=" + uniPatched + "，UniTask终态=" + uniTerminalPatched + "，chooseSession=" + choosePatched + "）" + (uniErr.Length > 0 ? " uniErr=" + uniErr : "") + (uniTerminalErr.Length > 0 ? " uniTerminalErr=" + uniTerminalErr : "") + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
             }
             catch (Exception ex)
             {
@@ -801,6 +883,46 @@ namespace Diceomancer.Coop.Plugin
             }
             catch { }
             return __exception;
+        }
+
+        // r41：AsyncUniTaskMethodBuilder.SetResult/SetException 前缀 —— 按状态机类型记完成欠账（不注入 __instance）。
+        // 无法从类型级挂点得到状态机实例，因此这里只能用"类型 + 欠账"模型：SetResult 时该类型若有存活 UniLease 就记欠账，
+        // 欠账 == 存活数时批量收尾；同类型多 Lease 时不猜实例。
+        private static void UniTaskSetResultPrefix(MethodBase __originalMethod)
+        {
+            if (!_enabled) return;
+            try { OnUniTaskBuilderTerminal(__originalMethod, "completed"); }
+            catch (Exception ex) { Emit("unilease_error", -1, -1, "phase=unileaseSetResult " + ex.Message); }
+        }
+
+        private static void UniTaskSetExceptionPrefix(MethodBase __originalMethod)
+        {
+            if (!_enabled) return;
+            try { OnUniTaskBuilderTerminal(__originalMethod, "exception"); }
+            catch (Exception ex) { Emit("unilease_error", -1, -1, "phase=unileaseSetException " + ex.Message); }
+        }
+
+        private static void OnUniTaskBuilderTerminal(MethodBase __originalMethod, string why)
+        {
+            // builder 是泛型结构体/结构体，类型级挂点拿不到状态机实例；只能从调用栈推断是哪一个状态机类型完成了。
+            // 做法：调用栈里出现的 Damage/<DealDamage>d__N / <AdjustDamage>d__N 类型名 + 当前存活 UniLease 的 SmType 匹配。
+            try
+            {
+                string hint = StackHint();
+                if (string.IsNullOrEmpty(hint)) return;
+                // 找栈中最内层（最早出现）的 "<DealDamage>d__" / "<AdjustDamage>d__" 片段，映射到存活 Lease 的 SmType
+                Type hitType = null; int bestPos = int.MaxValue;
+                for (int i = 0; i < _uniLeases.Count; i++)
+                {
+                    var l = _uniLeases[i];
+                    if (l == null || l.Ended || l.SmType == null || string.IsNullOrEmpty(l.MatchToken)) continue;
+                    int pos = hint.IndexOf(l.MatchToken, StringComparison.Ordinal);
+                    if (pos >= 0 && pos < bestPos) { bestPos = pos; hitType = l.SmType; }
+                }
+                if (hitType == null) return;
+                OnUniTaskCompleted(hitType, why);
+            }
+            catch { }
         }
 
         private static string TriggerNameOf(object trig)

@@ -1,15 +1,32 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 40 + diagnostic ResolutionTrace + one sync fix; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 41 + diagnostic ResolutionTrace + sync fix; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   786952178f5fdc81cdf442992311d51f15516ba144f43a9a7d4c97090d9a2790
+DiceomancerCoop.dll   c5f4acf70f9335c8ee015df1006e563a4970ebfecfdb375596360c66c286266d
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 79/79 tests pass.
-- Round 40 diagnostic build + one independent sync fix (78695217, 917,504 B, 167 hooks, not packaged in the full zip):
+- Round 41 diagnostic build + sync-fix completion (C5F4ACF7, 922,112 B, 173 hooks, not packaged in the full zip):
+  ResolutionTrace r41 —
+  UniTask Lease real terminal tracking: DamageCallPrefix records the async state-machine type; AsyncUniTaskMethodBuilder
+  (non-generic) and closed generics AsyncUniTaskMethodBuilder<int> / <Damage.DamageResult> SetResult/SetException prefixes
+  (6 hooks) report completion by state-machine type with a per-type debt model. cmd_terminal no longer closes UniTask
+  leases; CloseUniLeasesForScope is only a fallback at Scope freeze. Result: unilease_begin/end A 90/90, B 46/46, all
+  released by unilease_terminal:completed, zero scope_closed fallbacks; both <DealDamage>d__1 and <AdjustDamage>d__4 seen.
+  choose-session can now only be ended by the SubmitChangeRNumber lease (AsyncLease.EndsChooseSession; state machine
+  identified by declaring type + method name, no longer by the compiler-generated d__61 suffix). CurrentScopeForUniStart
+  now classifies origin first and excludes remoteControl before inheriting async/trigger/command scope.
+  Sync fix completion (EnemySync.ScaleSections): the SuppressHpEvents guard now wraps the whole method including the
+  before==null/oldMax<=0 FillSections fallback branch.
+  Final LAN run 2027-01-02 21:07–21:12 (5 wins each side): unscoped_shared_write A 0 / B 0; B difficulty rounds all
+  baseline_end hpProduced=0 hpSent=0; A had 2 mismatches / 1 fork from the old BattleScope same-battle heartbeat residual
+  ("忽略 P1 的血量设置（他在另一场战斗里）" then seat-change resend), not from r41. Not directly exercised: two concurrent
+  Damage chains in one scope (uniPeak=1), UniTask multi-lease debt batch, FillSections fallback branch, SetException path.
+  Trace only; no Ticket, no formal ResolutionGroup. See docs/RESOLUTION-TRACE-FINDINGS.md (ninth diagnosis).
+- Round 40 diagnostic build + one independent sync fix (78695217, 917,504 B, 167 hooks, superseded by r41):
   ResolutionTrace r40 —
   async-void same-type overlap: pending>1 pushes an ambiguous placeholder (never attributed, unscoped) and emits
   async_lease_ambiguous; completion uses a per-type debt model (debt < live => release nothing; debt == live => batch close).
