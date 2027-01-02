@@ -1,14 +1,22 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 45 + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 46 + diagnostic ResolutionTrace + lifecycle/UniTask self-test probes + sync fix on branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   f1d641916d46a926d7f6cb3d1cb870d552e98b435727dfdf753b52fa0da514b0
+DiceomancerCoop.dll   8457a042de741691092b96545511336fcd1c9072dc94569a9224f7e561cd7c79
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
 Verification: compile OK (0 errors); 141/141 tests pass.
+- Round 46 diagnostic build (8457A042, 939,520 B, 173 hooks, not packaged in the full zip):
+  Counter probe tightened: verified CardBase.CardBeenCountered (void, sets _isCountered) and CommandResolveCard.
+  CardBeenCountered (private async) are distinct same-named methods, so r45 did not double-run one method; still, r46
+  only sets CardBase._isCountered=true via reflection (no game method call) and lets Execute run the real counter
+  branch once. Probe/comment stale "new CommandGameOver()" text corrected to the actual GameOverAndCleanAllCommand.
+  Final regression: probes off -> 0 probe events; A 37/37, B 25/25 unilease terminal:completed; 0 mismatch/0 fork.
+  BattleScope old issue analysed (heartbeat InBattle/AnyEnemy flicker -> seat signature -> non-ordered full resend
+  interleaving with ordered HP deltas), not fixed in r46.
 - Round 45 diagnostic build (F1D64191, 939,520 B, 173 hooks, not packaged in the full zip):
   Lifecycle P1 targeted sampling (no UniTask model change, no new hooks, no sync change).
   Corrected r44 P1 census by ev|reason: skipped_invalid 8, cleanup_dropped 415, gameover_cleanup 14,

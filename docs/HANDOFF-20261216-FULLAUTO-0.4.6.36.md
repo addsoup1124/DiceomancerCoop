@@ -6,11 +6,12 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **939,520 B / SHA256 `F1D641916D46A926D7F6CB3D1CB870D552E98B435727DFDF753B52FA0DA514B0`**（第 45 轮**诊断构建 + 生命周期 P1 定向探针**，2027-01-02 22:59:39–23:02:21 验证过、已关闭归档；见 §34；含默认关闭的 `ResolutionTrace` 只读诊断 r45 + 默认关闭的 `DICE_COOP_UNITASK_PROBE=1` 与 `DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve|gameover_at_finish`；**141 tests passed**）
-  - r45 按 GPT 对 r44 的复审（**不改 UniTask 模型、不新增挂点 173 个不变**）：**① 更正 r44 的 P1 盘点口径**（按 `ev|reason` 重新聚合：`skipped_invalid=8`、`cleanup_dropped=415`、`gameover_cleanup=14`、`unknown_removal=230`、`finish_cancelled=84` 均有真实样本；r44 只按事件名统计漏了 `reason=` 字段；真正零样本的是 `countered_start`、`finish_keep_running`、`resolver_complete_no_finish`）；**② 反制路径**（新增 `ResolutionTrace.LifecycleProbe.cs`，token `counter_at_resolve` 在 resolve 帧建立后调用真实 `CardBase.CardBeenCountered()` → `countered_start` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered` → `cmd_terminal completed`）；**③ Running-at-cleanup**（token `gameover_at_finish` 在 Finish 执行前缀调用真实 `GameOverAndCleanAllCommand()` → `cleanup_candidate executing=1 state=finish_running` → `cleanup_begin reason=gameover_cleanup running=1` → `finish_keep_running` → `cleanup_confirmed keepRunning=1` → 该 Finish 继续跑完 `finish_complete` → `frame_closed terminal=finish_complete`）。
-  - r45 探针轮：counter（`C5D8D8AA…`，22:52:01–22:53:58，A 开探针/B 不开，各 2 胜）A `countered_start=1`、`resolver_complete_no_finish=1`、`unilease` 16/16，B 12/12，0 不一致；gameover（`5DEC3843…`，22:56:52–22:58:38，各 2 胜）A `cleanup_begin=3`（`gameover_cleanup finishes=1 running=1`×1、`battle_over_cleanup`×2）、`finish_keep_running=1`、`finish_complete=4`、`finish_cancelled=1`，B `finish_keep_running=0`；A 状态不一致 1（@#8，本地 3/60 vs 对方「敌=分场」）/ 分叉 0。归档 `...-20270102-2252-r45-counter/`、`...-20270102-2256-r45-gameover/`。
-  - r45 最终版验证（`F1D64191…`，22:59:39–23:02:21，两端探针均未开）：安装日志 `ResolutionTrace r45`、173 挂点；**0 条 probe 事件**；A/B 各 3 胜，`unilease` A 53/53、B 48/48 全 completed；choose_session 8/8 与 6/6；`unscoped_shared_write` 0/0；A 状态不一致 1（@#8，本地 7/60 vs 对方 10/60，`同场座位变化(0,1)`）/ 分叉 0，B 0/0。归档 `...-20270102-2259-r45-final/`。
-  - r45 未覆盖：反制与 Running-at-cleanup 都是**探针注入**的受控样本（正常对局自然出现频率未知）；`gameover_at_finish` 调真实 `GameOverAndCleanAllCommand()`，绕过了被 `DeathSync.GameOverPrefix` 有意拦截的 `new CommandGameOver()` 构造链；BattleScope 旧问题仍在。
+- 当前最新源码构建：`DiceomancerCoop.dll` **939,520 B / SHA256 `8457A042DE741691092B96545511336FCD1C9072DC94569A9224F7E561CD7C79`**（第 46 轮**诊断构建 + 探针收紧**，2027-01-02 23:19:13–23:21:39 最终回归过、已关闭归档；见 §35；含默认关闭的 `ResolutionTrace` 只读诊断 r46 + 默认关闭的 `DICE_COOP_UNITASK_PROBE=1` 与 `DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve[仅置标记]|gameover_at_finish`；**141 tests passed**）
+  - r46 按 GPT 对 r45 的复审（**不改 UniTask 模型、不新增挂点 173 个不变、不改同步行为**）：**① 反制探针收紧**——核实 `CardBase.CardBeenCountered()`（void，只设 `_isCountered`）与 `CommandResolveCard.CardBeenCountered()`（private async，反制动画/换位）是**同名不同类**，r45 并未重复执行同一方法；但 r46 仍改为**只反射置 `CardBase._isCountered=true`**、不调用任何游戏方法，由原始 `Execute` 自己走一次真实反制分支（避开 `CardCantBeCountered` 的 `AlterFeedBack` 副作用）；**② 修正过期注释**——`ResolutionTrace.LifecycleProbe.cs` 与 `ResolutionTrace.cs` 两处调用点注释原先仍写 `new CommandGameOver()`，已改为实际的 `PlayerCommandHandler.GameOverAndCleanAllCommand()`；**③ BattleScope 旧账独立分析**（未修）：心跳 `InBattle=AnyEnemy` 瞬时抖动 → 座签 `(0,1)→(0)→(0,1)` → 每次 `_lastSent=""` 触发**非定序 Control** 全量重发，与定序 HP 增量交错 → 采样不一致。
+  - r46 实测（`8457A042…`）：counter 轮（23:11:03–23:12:43，A 开探针/B 不开，各 2 胜）`lifecycle_probe_counter_inject`（仅置标记）→ `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered` → `cmd_terminal completed`；A `unilease` 13/13、B 12/12；0 不一致。gameover 轮（23:13:03–23:14:40，各 2 胜）`finish_keep_running=1`、`cleanup_confirmed keepRunning=1`、`finish_complete id=1` 行为不变；A 状态不一致 1（@#3，本地 3/40 vs 对方「敌=分场」）/ 分叉 0。
+  - r46 最终回归（`8457A042…`，23:19:13–23:21:39，约 2.4 分钟，两端探针均未开）：安装日志 `ResolutionTrace r46`、173 挂点；**0 条 probe 事件**；A/B 各 2 胜；`unilease` A **37/37**、B **25/25** 全 `unilease_terminal:completed`；choose_session 6/6 与 6/6；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。归档 `...-20270102-2319-r46-final/`（A 1,124,904 B `80F6550A…`；B 1,229,875 B `359A7542…`）。
+  - r46 未覆盖：反制/Running-at-cleanup 仍为探针注入的受控样本；BattleScope 旧账未修（仅分析，r46 gameover 轮仍复现 1 次）；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
+  - 上一个诊断构建（r45）：`F1D64191…`，939,520 B，2027-01-02 22:59–23:02；生命周期 P1 定向取样（反制 + Running-at-cleanup）、更正 r44 盘点口径；141 tests passed。见 §34 与 findings 第十三次诊断。
   - 上一个诊断构建（r44）：`CFCD0F06…`，936,960 B，2027-01-02 22:28–22:31；延迟回收边界单测 + 探针 D、P1 样本盘点；141 tests passed。见 §33 与 findings 第十二次诊断。
   - 上一个诊断构建（r43）：`96C0878E…`，933,888 B，2027-01-02 22:03–22:06；欠账模型严格 == / 存活数变化清账 / 超额 fail-closed、UniTask 自测入口（并发两 Lease + SetException）；127 tests passed。见 §32 与 findings 第十一次诊断。
   - 上一个诊断构建（r42）：`B3061972…`，925,184 B，2027-01-02 21:29–21:34；UniTask 终态「最内层 async 状态机帧」、`UniTaskLeaseDebt` 纯类 + 20 断言、EnemySync 修复拆出独立分支；`unilease_terminal` A89/89、B73/73。见 §31 与 findings 第十次诊断。
@@ -1555,4 +1556,27 @@ r44 只按事件名聚合，漏了 `reason=` 字段。按 `ev|reason` 重新聚�
 - 反制与 Running-at-cleanup 均为**探针注入**的受控样本；正常对局自然出现频率未知（历史归档 `EnemyIntentionCounterSpell` 仅 3 次提及、未产生 countered_start）。
 - `gameover_at_finish` 调真实 `GameOverAndCleanAllCommand()`，绕过被 `DeathSync.GameOverPrefix` 有意拦截的 `new CommandGameOver()` 构造链。
 - BattleScope 旧问题仍在；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
+- 仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；zip 仍为 r31。
+
+## 35. 第 46 轮（2027-01-02 23:11–23:21）：反制探针收紧为仅置 `_isCountered` 标记、注释对齐实现、BattleScope 旧账独立分析（r46）
+
+> 诊断默认关闭；探针默认关闭。**未改 UniTask 模型、未新增挂点（173 个）、未改同步行为**。不启动 Ticket、不做正式 ResolutionGroup。
+
+### 35.1 反制探针重复调用核查
+- 游戏源码里两个同名不同类方法：`CardBase.CardBeenCountered()`（`public void`，只设 `_isCountered=true`，或 `CardCantBeCountered` 时 `AlterFeedBack()`）；`CommandResolveCard.CardBeenCountered()`（`private async UniTask`，反制动画/音效/换位/`ResetCountered`）。`Execute` 里 `await CardBeenCountered()` 调的是后者；r45 探针反射的是 `card.GetType()`（`CardBase`）的 void 版本——**没有重复执行同一方法**，也没有未观察的 awaitable。
+- r46 仍收紧：`counter_at_resolve` 只反射置 `CardBase._isCountered=true`（`private bool`），不调用任何游戏方法；原始 `Execute` 自己走一次真实反制分支。实测（`8457A042…`，23:11:03–23:12:43，各 2 胜，归档 `...-20270102-2311-r46-counter/`）：`lifecycle_probe_counter_inject`（仅置标记）→ `countered_start id=1` → `resolver_complete_no_finish countered=1` → `frame_closed terminal=resolver_countered` → `cmd_terminal completed`；A 13/13、B 12/12，0 不一致。
+
+### 35.2 注释修正
+- `ResolutionTrace.LifecycleProbe.cs` 顶部 XML 与 `ResolutionTrace.cs` 两处调用点注释改为实际实现：`gameover_at_finish` 直接调 `PlayerCommandHandler.GameOverAndCleanAllCommand()`，**不经过** `new CommandGameOver()`。回归（23:13:03–23:14:40，各 2 胜，归档 `...-20270102-2313-r46-gameover/`）行为不变：`finish_keep_running=1`、`cleanup_confirmed keepRunning=1`、`finish_complete id=1`；A 1 次不一致（@#3，本地 3/40 vs 对方「敌=分场」）/ 分叉 0。
+
+### 35.3 最终回归（`8457A042…`，939,520 B，23:19:13–23:21:39，探针均未开）
+- 安装日志 `ResolutionTrace r46`、173 挂点、0 条 probe 事件；A/B 各 2 胜；`unilease` A 37/37、B 25/25 全 completed；choose_session 6/6 与 6/6；unscoped 0/0；状态不一致 0/0、分叉 0/0。归档 `...-20270102-2319-r46-final/`（A 1,124,904 B `80F6550A…`；B 1,229,875 B `359A7542…`）。
+
+### 35.4 BattleScope 旧账独立分析（未修）
+- 链路：`PlayerStateSync.Capture` 的 `InBattle = EnemySync.AnyEnemy ? 1 : 0`、`BattleId = AnyEnemy ? SafeNodeIndex() : -1` 是瞬时快照 → 开战/收尾/换节点瞬间 B 侧 `AnyEnemy` 短暂为 false → A 的 `BattleScope.InBattleSeats()` 座签 `(0,1)→(0)→(0,1)` 抖动 → `EnemySync.Tick` 每次 `_lastSent=""` 触发**非定序 Control** 的 `EnemyStateAction` 全量重发 → 与定序的 HP 增量（`SendOrdered`）交错 → 采样时刻两端 HP 不同 → 「状态不一致」/`敌=分场`。
+- r46 未修；可能方向：座签去抖/迟滞、全量重发也走定序、或「刚离开战斗」心跳宽限一拍。留待单独同步修复。
+
+### 35.5 未覆盖 / 下一步
+- 反制/Running-at-cleanup 仍为探针注入的受控样本；BattleScope 旧账未修（r46 gameover 轮仍复现 1 次）。
+- `EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
 - 仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；zip 仍为 r31。

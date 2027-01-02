@@ -1020,3 +1020,52 @@ ew CommandGameOver() 构造链（联机下该构造本就被拦，属设计行�
 - 未新增挂点、未改 UniTask 模型、未改同步行为；EnemySync 修复仍在独立分支 sync/enemysync-scaling-fix @ 8799ae。
 - BattleScope 旧问题仍在（r45 探针轮与最终版 A 各 1 次不一致），属独立同步问题。
 - **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。
+
+---
+
+# 第十四次诊断（r46，2027-01-02 23:11–23:21）：反制探针改为仅置 _isCountered 标记（不调用游戏方法）；修正两处过期注释；BattleScope 旧账独立分析
+
+**目的**：按 GPT 对 r45 的复审：① 核实并修正反制探针是否重复执行 CardBeenCountered()；② 修正 gameover_at_finish 的过期注释；③ 把 BattleScope 座位变化后的敌人全量重发问题作为独立同步问题分析。**不改 UniTask 模型、不新增挂点（仍 173 个）、不改同步行为。**
+
+**构建**：最终交付版 `8457A042DE741691092B96545511336FCD1C9072DC94569A9224F7E561CD7C79`（939,520 B，173 挂点；安装日志 r46；counter_at_resolve 已改为仅置标记）；Core `FB98BE83…` 未变；**141 tests passed**。
+
+## 1. 反制探针「重复调用 CardBeenCountered」核查（GPT 复审 §2）
+- **两个同名但不同类的方法**（游戏反编译源码）：
+  - Card.CardBase.CardBeenCountered()：public void，同步，只有 if (RuleManager.Instance.ContainSpecialStrategy("CardCantBeCountered", …)) alterStrategy.AlterFeedBack(); else _isCountered = true;；
+  - Command.CommandResolveCard.CardBeenCountered()：private async UniTask，是反制动画/音效/换位置/ResetCountered() 的那一大段。
+- CommandResolveCard.Execute 里 if (_card.IsCardCountered()) { await CardBeenCountered(); return; } 调的是**自己的** private async 版本；r45 探针反射 card.GetType().GetMethod("CardBeenCountered") 调的是 CardBase 的 void 版本。**所以 r45 并没有把同一个方法执行两次**，wait 的也是另一份方法，不存在未观察的 awaitable。
+- **但仍按复审建议收紧**：r46 的 counter_at_resolve 不再调用任何游戏方法，只反射 CardBase._isCountered（private bool）并 SetValue(card, true)；随后原始 Execute 自己检查 IsCardCountered() 为真，走且仅走一次游戏真实反制分支。这样也避开了 CardCantBeCountered 策略分支的额外 AlterFeedBack() 副作用。
+- 实测（`8457A042…`，23:11:03 启动、23:12:43 关闭，A 开探针/B 不开，各 2 胜；归档 build/incoming/fullauto-0.4.6.36-20270102-2311-r46-counter/，A 580,636 B 6BA04986…、B 652,847 B 371326DB…）：
+  - lifecycle_probe_counter_inject … note=r46 探针仅置 CardBase._isCountered=true（不调用游戏方法）…
+  - countered_start id=1 card=StoneAxe enc=5000#1（CounteredPrefix 命中 resolve 帧）
+  - esolver_complete_no_finish id=1 countered=1 scope=#S18
+  - rame_closed id=1 terminal=resolver_countered
+  - cmd_terminal type=CommandResolveCard scope=#S18 reason=completed
+  - A unilease 13/13、B 12/12；状态不一致 0/0、分叉 0/0。
+
+## 2. gameover_at_finish 注释修正（GPT 复审 §4）
+- ResolutionTrace.LifecycleProbe.cs 顶部 XML 注释与 ResolutionTrace.cs 两处调用点注释，原先仍写「通过反射调用真实 
+ew CommandGameOver()」，实际实现是直接调 PlayerCommandHandler.GameOverAndCleanAllCommand()（因为联机队友活着时 
+ew CommandGameOver() 会被插件 DeathSync.GameOverPrefix 有意拦截）。r46 已全部改成实际实现。
+- 回归（`8457A042…`，23:13:03 启动、23:14:40 关闭，A 开探针/B 不开，各 2 胜；归档 ...-20270102-2313-r46-gameover/，A 572,421 B A5EB03C1…、B 584,426 B 559AACE3…）：inish_execute_start id=1 state=running → lifecycle_probe_gameover_inject via=PlayerCommandHandler.GameOverAndCleanAllCommand → cleanup_begin reason=gameover_cleanup finishes=1 running=1 → inish_keep_running id=1 executing=1 → cleanup_confirmed keepRunning=1 → inish_complete id=1；行为与 r45 一致。A 状态不一致 1（@#3，本地 3/40 vs 对方「敌=分场」，前后 同场座位变化(0)→(0,1)）/ 分叉 0。
+
+## 3. 最终版回归（`8457A042…`，23:19:13 启动、23:21:39 关闭，约 2.4 分钟，两端探针均未开）
+归档 uild/incoming/fullauto-0.4.6.36-20270102-2319-r46-final/（A-host 1,124,904 B 80F6550A…；B-client 1,229,875 B 359A7542…）：
+- 安装日志 ResolutionTrace r46 已启用（173 个挂点…）；**0 条 lifecycle_probe_ / unitask_probe_ 事件**。
+- A/B 各 2 胜；unilease_begin/end A **37/37**、B **25/25** 全 unilease_terminal:completed；choose_session 6/6 与 6/6；unscoped_shared_write 0/0；状态不一致 0/0、分叉 0/0。
+
+## 4. BattleScope 旧账：独立分析（r46 未改同步，仅取证）
+- 现象（r45 最终版 @#8、r46 gameover 轮 @#3 等）：A 端日志反复出现 同场座位变化（0）→ 下一轮重发敌人全量 紧接 同场座位变化（0,1）→ …，随后报「状态不一致」；对方 : 敌=分场 说明采样时 BattleScope.CountWithMe < RosterCount（即 A 认为 B 不在同一场），而本地仍有怪。
+- 已核实的链路：
+  - 座签来自 EnemySync.Tick 的 BattleScope.InBattleSeats()（按 PlayerStateSync 心跳里的 InBattle==1 && BattleId==myId 过滤，另加 NodeIndex==myId 兜底）；
+  - B 侧心跳的 InBattle = EnemySync.AnyEnemy ? 1 : 0、BattleId = AnyEnemy ? SafeNodeIndex() : -1（PlayerStateSync.Capture）——**AnyEnemy 是瞬时快照**；
+  - 战斗开始/结束、地图切换、MapEngage 瞬间，B 侧 AnyEnemy 会短暂为 false，心跳发出 InBattle=0/BattleId=-1 → A 的 InBattleSeats() 少一个座位 → 座签 (0,1)→(0)；下一心跳恢复后又 (0)→(0,1) → 每次都 _lastSent="" 触发全量重发。
+  - 全量重发本身是 Sync.Send(EnemyStateAction)（**非定序 Control 通道**），而 HP 增量走 SendOrdered（定序）；两者交错时全量可能把在途 delta 覆盖/重复 → 采样时刻两端 HP 不同 → 「状态不一致」。
+- 结论：这是**独立于诊断的同步问题**（心跳 InBattle 瞬时抖动 → 座签抖动 → 非定序全量重发与定序增量交错）。r46 未修（按复审要求不并入 UniTask/诊断主线），留待单独同步修复；可能方向：座签去抖/迟滞、或全量重发也走定序/或把「刚离开战斗」的心跳宽限一拍。
+- 注：46 final 与 46 counter 两轮状态不一致 0/0；46 gameover 轮 1 次（@#3，敌=分场），仍属该旧账。
+
+## 5. 未覆盖 / 限制（如实）
+- 反制、Running-at-cleanup 仍为**探针注入**的受控样本；正常对局自然出现频率未知。
+- r46 未改 UniTask 模型、未新增挂点、未改同步行为；EnemySync 修复仍在独立分支 sync/enemysync-scaling-fix @ 8799ae。
+- BattleScope 旧账未修，仅分析。
+- **仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup**；zip 仍为 r31。

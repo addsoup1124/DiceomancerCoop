@@ -9,20 +9,26 @@ namespace Diceomancer.Coop.Plugin
     /// 默认关闭，不改任何同步行为）。目的：为 r44 盘点出的零样本路径提供可控入口。
     ///
     /// token（逗号分隔；`1` 等价于全部）：
-    ///   counter_at_resolve  —— 在第一个 CommandResolveCard.Execute 的前缀（resolve 帧已建立后）调用该卡片的
-    ///                          真实 `CardBase.CardBeenCountered()`。随后 Execute 自己检查 `IsCardCountered()` 为真，
-    ///                          走游戏真实的「被反制」分支（`await CardBeenCountered()` → 不创建 CommandCardFinish → 返回）。
+    ///   counter_at_resolve  —— r46 修正：不再调用 `CardBase.CardBeenCountered()`（它会走 RuleManager 的
+    ///                          `CardCantBeCountered` 分支并可能产生额外反馈；虽然它只是 void 置位、与
+    ///                          `CommandResolveCard.CardBeenCountered()` 同名但不同类，探针仍应避免调用任何游戏方法）。
+    ///                          改为**直接置卡片的 `_isCountered = true` 标记**，让原始 `CommandResolveCard.Execute`
+    ///                          自己检查 `IsCardCountered()` 为真，走且仅走一次游戏真实的反制分支
+    ///                          （`await this.CardBeenCountered()` → 不创建 CommandCardFinish → 返回）。
     ///                          期望：`countered_start`（CounteredPrefix，命中 resolve 帧）→ `resolver_complete_no_finish countered=1`
     ///                          → 帧以 `resolver_countered` 关闭。
     ///   gameover_at_finish  —— 在第一个 CommandCardFinish.Execute 的前缀（Finish 正在执行、且仍在 CommandQueue 里）
-    ///                          通过反射调用真实 `new CommandGameOver()`（与暂停菜单「放弃本局」同一条构造路径：
-    ///                          GameOver() → PlayerCommandHandler.GameOverAndCleanAllCommand() → 清队）。
+    ///                          反射调用真实 `PlayerCommandHandler.GameOverAndCleanAllCommand()`（`CommandGameOver.GameOver()`
+    ///                          内部做清队的那一句；**不经过** `new CommandGameOver()` 构造——联机队友活着时该构造会被
+    ///                          插件 `DeathSync.GameOverPrefix` 有意拦截）。
     ///                          期望：`cleanup_begin reason=gameover_cleanup … running=1 finishes>=1`、`cleanup_candidate … executing=1`
     ///                          → `finish_keep_running`（正在执行的 Finish 不取消）→ `cleanup_confirmed keepRunning>=1`
     ///                          → 该 Finish 继续跑完并 `finish_complete`。
     ///
-    /// 说明：这是受控测试入口（与 r43 的 UniTask 探针同一性质），不是对正常对局出现频率的采样；它调用的都是游戏
-    /// 自己的真实方法/构造函数，未修改任何同步代码。
+    /// 说明：这是受控测试入口（与 r43 的 UniTask 探针同一性质），不是对正常对局出现频率的采样；它只置 `_isCountered`
+    /// 标记或调用游戏自己的 `GameOverAndCleanAllCommand()`，未修改任何同步代码。
+    /// r46 修正：反制探针不再调用 `CardBase.CardBeenCountered()`；`gameover_at_finish` 注释改为实际实现
+    /// （直接调 `PlayerCommandHandler.GameOverAndCleanAllCommand()`，不经过 `new CommandGameOver()`）。
     /// </summary>
     internal static partial class ResolutionTrace
     {
@@ -51,12 +57,18 @@ namespace Diceomancer.Coop.Plugin
             {
                 object card = CardOf(resolveCmd);
                 if (card == null) { Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve: card=null"); return; }
-                var m = card.GetType().GetMethod("CardBeenCountered", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
-                if (m == null) { Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve: CardBeenCountered missing"); return; }
+                // r46：只置标记，不调用任何游戏方法。`CommandResolveCard.Execute` 自己会检查 `IsCardCountered()`
+                // 并调用它自己的 async `CardBeenCountered()`（与 CardBase.CardBeenCountered 同名不同类）。
+                var f = card.GetType().GetField("_isCountered", BindingFlags.NonPublic | BindingFlags.Instance);
+                if (f == null || f.FieldType != typeof(bool))
+                {
+                    Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve: CardBase._isCountered(bool) missing");
+                    return;
+                }
                 Emit("lifecycle_probe_counter_inject", -1, -1,
                     "card=" + NameOf(card) + " resolve=" + ObjId(resolveCmd) +
-                    " note=r45 探针在 CommandResolveCard.Execute 前缀调用真实 CardBase.CardBeenCountered()；Execute 随后会走真实反制分支");
-                m.Invoke(card, null);
+                    " note=r46 探针仅置 CardBase._isCountered=true（不调用游戏方法）；随后 Execute 自己检查 IsCardCountered() 并走一次真实反制分支");
+                f.SetValue(card, true);
             }
             catch (Exception ex) { Emit("lifecycle_probe_error", -1, -1, "counter_at_resolve " + ex.GetType().Name + ":" + ex.Message); }
         }

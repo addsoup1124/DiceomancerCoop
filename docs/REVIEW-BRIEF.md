@@ -1,7 +1,7 @@
 # REVIEW BRIEF — DiceomancerCoop 0.4.6.36（2026-12-31 快照）
 
 给外部审阅者（GPT）的一页版。完整历史在 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`，重点 §18–§23。
-源码对应：插件**诊断构建** `F1D64191…`（r45，939,520 B，173 个挂点，含默认关闭的 ResolutionTrace、UniTask 自测入口与生命周期探针；同步修复与 r41 相同，已拆到 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；141 tests passed。r32–r45 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§34。r45 已落地：不改 UniTask 模型、不新增挂点；按 `ev|reason` 更正 P1 盘点（`skipped_invalid=8`、`cleanup_dropped=415`、`gameover_cleanup=14`、`unknown_removal=230` 均有真实样本）；新增默认关闭的 `ResolutionTrace.LifecycleProbe.cs`，以 `counter_at_resolve` 取得真实 `countered_start`→`resolver_complete_no_finish`→`resolver_countered` 样本、以 `gameover_at_finish` 取得 `finish_keep_running`→`cleanup_confirmed keepRunning=1`→Finish 继续完成样本。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
+源码对应：插件**诊断构建** `8457A042…`（r46，939,520 B，173 个挂点，含默认关闭的 ResolutionTrace、UniTask 自测入口与生命周期探针；同步修复与 r41 相同，已拆到 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；141 tests passed。r32–r46 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§35。r46 已落地：反制探针不再调用游戏方法，只反射置 `CardBase._isCountered=true`，由 `Execute` 自己走一次真实反制分支（并核实 `CardBase.CardBeenCountered` 与 `CommandResolveCard.CardBeenCountered` 同名不同类，r45 未重复执行同一方法）；`gameover_at_finish` 过期注释改为实际的 `GameOverAndCleanAllCommand()`；BattleScope 旧账独立分析（心跳 `InBattle` 抖动 → 座签抖动 → 非定序全量重发与定序 HP 增量交错），未修。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
 
 ## 1. 系统模型（务必先理解）
 

@@ -574,7 +574,7 @@ namespace Diceomancer.Coop.Plugin
                 if (winM != null) { harmony.Patch(winM, prefix: new HarmonyMethod(hook(nameof(WinPrefix)))); patched++; }
 
                 _enabled = patched > 0;
-                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r45 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；…（r45：+UniTask 自测入口 DICE_COOP_UNITASK_PROBE=1；+生命周期探针 DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve|gameover_at_finish）asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "，UniTask调用点=" + uniPatched + "，UniTask终态=" + uniTerminalPatched + "，chooseSession=" + choosePatched + "）" + (uniErr.Length > 0 ? " uniErr=" + uniErr : "") + (uniTerminalErr.Length > 0 ? " uniTerminalErr=" + uniTerminalErr : "") + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
+                DiceCoopPlugin.Log?.LogInfo("[Coop][追踪] ResolutionTrace r46 " + (_enabled ? "已启用（" + patched + " 个挂点，仅诊断；…（r46：+UniTask 自测入口 DICE_COOP_UNITASK_PROBE=1；+生命周期探针 DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve[仅置标记]|gameover_at_finish）asyncVoid状态机=" + asyncPatched + "，调用点=" + asyncCallsitePatched + "，调用点失败=" + asyncCallsiteFailed + "，builder字段=" + builderFieldSeen + "，非AsyncVoid=" + builderUnmatched + "，排除命令循环=" + asyncSkipped + "，UniTask调用点=" + uniPatched + "，UniTask终态=" + uniTerminalPatched + "，chooseSession=" + choosePatched + "）" + (uniErr.Length > 0 ? " uniErr=" + uniErr : "") + (uniTerminalErr.Length > 0 ? " uniTerminalErr=" + uniTerminalErr : "") + (asyncErrSample.Length > 0 ? " asyncErr=" + asyncErrSample : "") : "未找到挂点，未启用"));
             }
             catch (Exception ex)
             {
@@ -742,7 +742,7 @@ namespace Diceomancer.Coop.Plugin
             _open.Add(f);
             if (__instance != null) _resolveToFrame[__instance] = f;
             Emit("execute_start", f.Id, f.Parent, "card=" + f.CardName + " enc=" + f.Encounter + " source=" + f.Source + " open=" + _open.Count + " scope=" + ScopeTag(f.ScopeId));
-            // r45：生命周期探针（默认关闭；DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve 时在帧建立后调用真实 CardBeenCountered）
+            // r45/r46：生命周期探针（默认关闭；DICE_COOP_LIFECYCLE_PROBE=counter_at_resolve 时在帧建立后仅置 _isCountered 标记，由 Execute 自己走反制分支）
             try { LifecycleProbeOnResolveStart(__instance); } catch { }
         }
 
@@ -821,7 +821,7 @@ namespace Diceomancer.Coop.Plugin
                 Emit("finish_execute_start", f.Id, f.Parent,
                     "card=" + f.CardName + " enc=" + f.Encounter + " finishObj=" + ObjId(__instance) +
                     (f.Closed ? " frameClosed=1" : "") + " state=" + FinishStateOf(f) + " scope=" + ScopeTag(ScopeIdOfCommand(__instance)));
-                // r45：生命周期探针（默认关闭；DICE_COOP_LIFECYCLE_PROBE=gameover_at_finish 时在 Finish 执行前缀触发真实 new CommandGameOver()）
+                // r45/r46：生命周期探针（默认关闭；DICE_COOP_LIFECYCLE_PROBE=gameover_at_finish 时在 Finish 执行前缀调用真实 GameOverAndCleanAllCommand()，不经过 new CommandGameOver()）
                 try { LifecycleProbeOnFinishStart(__instance); } catch { }
             }
             else
