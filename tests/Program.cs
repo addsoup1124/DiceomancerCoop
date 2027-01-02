@@ -105,6 +105,8 @@ namespace Diceomancer.Coop.Tests
                 TestUniTaskDebtLiveDropWithoutPruneRebases();
                 TestUniTaskDebtExcessDebtFailsClosed();
                 TestUniTaskDebtStrictEqualityOnly();
+                TestUniTaskDebtDroppedCompletionDelaysUntilFallback();
+                TestUniTaskDebtExternalCloseThenRemainingCompletes();
             }
             catch (Exception ex)
             {
@@ -757,6 +759,42 @@ namespace Diceomancer.Coop.Tests
             // fail-closed 之后新批次按正常规则走：2 个存活，第 1 次不关、第 2 次严格 == 关闭
             Check(!m.NoteCompletion(t, 2, out changed, out anomaly), "debt43: after anomaly reset, 2 live -> debt 1 (no close)");
             Check(m.NoteCompletion(t, 2, out changed, out anomaly), "debt43: after anomaly reset, 2nd completion closes");
+        }
+
+        // ── r44（GPT 复审）：存活数变化丢弃完成通知的代价 —— 延迟回收 + 最终兜底 ─────────────
+        private static void TestUniTaskDebtDroppedCompletionDelaysUntilFallback()
+        {
+            // 2 live，第 1 次完成 → 欠账 1/2（快照 2）
+            var m = new UniTaskLeaseDebtModel();
+            bool changed, anomaly;
+            var t = typeof(FakeSmA);
+            Check(!m.NoteCompletion(t, 2, out changed, out anomaly) && m.DebtOf(t) == 1, "debt44: 2 live -> debt 1/2");
+            // 同类型新 Lease 开始：存活 2→3；下一次完成通知触发 rebase 且被丢弃（不计入新批次）
+            Check(!m.NoteCompletion(t, 3, out changed, out anomaly), "debt44: live 2->3 completion dropped (no close)");
+            Check(changed && !anomaly, "debt44: live change -> rebase, not anomaly");
+            Check(m.DebtOf(t) == 0, "debt44: debt cleared after rebase");
+            // 新批次 live=3：剩余完成通知累计 2/3，永远到不了 3 → 终端路径不会关闭任何 Lease（延迟回收）
+            Check(!m.NoteCompletion(t, 3, out changed, out anomaly) && m.DebtOf(t) == 1, "debt44: remaining completion 1 -> debt 1/3");
+            Check(!m.NoteCompletion(t, 3, out changed, out anomaly) && m.DebtOf(t) == 2, "debt44: remaining completion 2 -> debt 2/3 (no close)");
+            Check(m.Prune(_ => 3) == 0, "debt44: prune keeps debt while live matches snapshot (3)");
+            // 最终由 Scope teardown 兜底关闭全部 3 个 Lease（live → 0）→ Prune 清掉陈旧欠账
+            Check(m.Prune(_ => 0) == 1, "debt44: fallback close (live 0) prunes stale debt");
+            Check(m.DebtOf(t) == 0, "debt44: debt 0 after fallback reclaim");
+            // 之后新批次行为正常：1 个 Lease 一次完成即关闭
+            Check(m.NoteCompletion(t, 1, out changed, out anomaly), "debt44: new batch after fallback closes normally");
+        }
+
+        private static void TestUniTaskDebtExternalCloseThenRemainingCompletes()
+        {
+            // 镜像真实 CloseUniLeasesForScope：外部关闭后紧跟 Prune（存活 2→1 与快照不符 → 清账）
+            var m = new UniTaskLeaseDebtModel();
+            bool changed, anomaly;
+            var t = typeof(FakeSmA);
+            Check(!m.NoteCompletion(t, 2, out changed, out anomaly) && m.DebtOf(t) == 1, "debt44b: 2 live -> debt 1/2");
+            Check(m.Prune(_ => 1) == 1, "debt44b: external close + prune clears old debt (2->1)");
+            // 剩余 Lease 自己的终态到达 → 新批次 live=1 → 1==1 立即收尾（此路径不延迟）
+            Check(m.NoteCompletion(t, 1, out changed, out anomaly), "debt44b: remaining lease completion closes as fresh batch");
+            Check(!changed && !anomaly, "debt44b: no rebase/anomaly for fresh batch");
         }
 
         private static void TestUniTaskDebtStrictEqualityOnly()

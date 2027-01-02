@@ -1,14 +1,22 @@
-DiceomancerCoop 0.4.6.36 (source snapshot through round 43 + diagnostic ResolutionTrace + UniTask self-test probe + sync fix on branch; packaged full zip remains round 31)
+DiceomancerCoop 0.4.6.36 (source snapshot through round 44 + diagnostic ResolutionTrace + UniTask self-test probe + sync fix on branch; packaged full zip remains round 31)
 PluginVersion: 0.4.6.36
 CoopSession.ContentVersion: 7
 Built: 2027-01-02 Asia/Shanghai
 
-DiceomancerCoop.dll   96c0878e63ac98c50dbcf8e7c92c7d99a557fe6e3f94b7f0c9f1dc507c227bf5
+DiceomancerCoop.dll   cfcd0f06dc809d14006e8e71957452b0a4a89c9ae853fc9b1dfe923245a8cff1
 Diceomancer.Coop.Core.dll fb98be8380bc4f548dff0b3978c231cdbd367c61c03408f7f74e49c91e77a744
 LiteNetLib.dll        572b27c5cbde98493868c9a80164f0230f77259964677260820f9ecdee7913b4
 BepInEx.dll           780f175821781c14fdc349bf214603b7bab594ac556aecb1f6679b80248133f0
 
-Verification: compile OK (0 errors); 127/127 tests pass.
+Verification: compile OK (0 errors); 141/141 tests pass.
+- Round 44 diagnostic build (CFCD0F06, 936,960 B, 173 hooks, not packaged in the full zip):
+  Deferred-reclaim boundary documented and unit-tested: when the live count changes, the current completion
+  notification is dropped (rebase) and a remaining lease may not be reclaimed until Scope teardown fallback.
+  +2 test methods / +14 assertions, 141 passed. Probe D reproduces it live: 2 live -> 3 live -> rebase drop ->
+  3 completed state machines but 3 leases retained -> CloseUniLeasesForScope fallback x3 (why=probe_scope_teardown).
+  Final build: probe off -> 0 probe events; A 30/30, B 36/36 unilease terminal:completed; uniPeak=1; 0 anomalies/rebases;
+  P1 census across 65 archives: cleanup_begin/confirmed 141, finish_cancelled 73 have samples; countered_start,
+  finish_keep_running, gameover_cleanup, cleanup_dropped, unknown_removal, skipped_invalid remain zero-sample.
 - Round 43 diagnostic build (96C0878E, 933,888 B, 173 hooks, not packaged in the full zip):
   ResolutionTrace r43 —
   Debt model: strict == only; each entry records LiveAtLastNote; live-count change clears the type debt and

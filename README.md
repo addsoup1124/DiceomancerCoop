@@ -3,7 +3,7 @@
 非官方《Diceomancer》联机协作 + 自动玩家 mod 的源码仓库（仅供审阅/开发）。
 与 UltraPiggyStudio 无关；仓库**不包含**任何游戏本体文件、反编译源码、游戏 DLL 或本地化资源，也不包含运行日志/存档/配置。
 
-当前快照：2027-01-02，0.4.6.36，插件源码对应**诊断构建** `96C0878E…`（r43，933,888 B，173 个挂点，含默认关闭的 ResolutionTrace 与默认关闭的 UniTask 自测入口 `DICE_COOP_UNITASK_PROBE=1`；同步修复已拆 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），127 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§32 和 `docs/RESOLUTION-TRACE-FINDINGS.md`（r43：欠账模型严格 == / 存活数变化清账重来 / 超额 fail-closed；UniTask 自测入口验证同类型两 Lease 并发与 SetException；`unilease_terminal` 两端 100% 收尾）。
+当前快照：2027-01-02，0.4.6.36，插件源码对应**诊断构建** `CFCD0F06…`（r44，936,960 B，173 个挂点，含默认关闭的 ResolutionTrace 与默认关闭的 UniTask 自测入口 `DICE_COOP_UNITASK_PROBE=1`；同步修复已拆 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B），141 条单元测试通过。最新架构定案与诊断结论见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§33 和 `docs/RESOLUTION-TRACE-FINDINGS.md`（r44：延迟回收边界单测 + 探针 D、P1 样本盘点、未扩展 UniTask 追踪）。
 完整历史与最新实测状态见 [`docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`](docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md)（重点读 §18–§23），**给外部审阅者的一页摘要见 [`docs/REVIEW-BRIEF.md`](docs/REVIEW-BRIEF.md)**。
 
 ## 目录

@@ -1,7 +1,7 @@
 # REVIEW BRIEF — DiceomancerCoop 0.4.6.36（2026-12-31 快照）
 
 给外部审阅者（GPT）的一页版。完整历史在 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md`，重点 §18–§23。
-源码对应：插件**诊断构建** `96C0878E…`（r43，933,888 B，173 个挂点，含默认关闭的 ResolutionTrace 与默认关闭的自测入口 `DICE_COOP_UNITASK_PROBE=1`；同步修复与 r41 相同，已拆到 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；127 tests passed。r32–r43 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§32。r43 已落地：欠账模型改为严格 `==`、存活数变化清账重来（`unilease_debt_rebase`）、超额 fail-closed（`unilease_debt_anomaly`）、`Prune` 比对快照；新增 UniTask 自测入口（并发两 Lease：欠账 1/2→2/2、`batch_all_done`；SetException：`unilease_terminal:exception` 且 await 方仍收到异常；真实 `AdjustDamage`/`DealDamage` null 实参触发 SetException 也已验证）；单测 127 passed。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
+源码对应：插件**诊断构建** `CFCD0F06…`（r44，936,960 B，173 个挂点，含默认关闭的 ResolutionTrace 与默认关闭的自测入口 `DICE_COOP_UNITASK_PROBE=1`；同步修复与 r41 相同，已拆到 `sync/enemysync-scaling-fix` 分支 `b8799ae` + `docs/SYNC-FIX-REVIEW.md`；非诊断打包版仍是 ED63BE93…）+ Core `FB98BE83…`（144,384 B）；141 tests passed。r32–r44 诊断结论见 `docs/RESOLUTION-TRACE-FINDINGS.md`，架构定案见 `docs/HANDOFF-20261216-FULLAUTO-0.4.6.36.md` §24–§33。r44 已落地：延迟回收边界（存活数变化丢弃完成通知 → 可能延迟 Lease 回收 → Scope teardown 兜底）写入模型注释并补 2 组单测（141 passed）；探针 D 运行期复现该链路（`unilease_debt_rebase` → 3 条 Lease 滞留 → `CloseUniLeasesForScope` 兜底 ×3）；P1 盘点：Running-at-cleanup/反制/GameOver/`skipped_invalid` 仍零样本。仍不宣布协议不变量定案，也不开始正式 ResolutionGroup。
 
 ## 1. 系统模型（务必先理解）
 

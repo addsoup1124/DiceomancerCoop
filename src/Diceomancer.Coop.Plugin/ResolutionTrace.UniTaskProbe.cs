@@ -56,7 +56,7 @@ namespace Diceomancer.Coop.Plugin
             {
                 await UniTask.Delay(1200);
                 Emit("unitask_probe_begin", -1, -1,
-                    "note=r43 诊断自测（DICE_COOP_UNITASK_PROBE=1）：A 同类型两 Lease 并发 / B 自建 SetException / C 真实状态机 SetException；不改同步行为");
+                    "note=r44 诊断自测（DICE_COOP_UNITASK_PROBE=1）：A 同类型两 Lease 并发 / B 自建 SetException / C 真实状态机 SetException / D 存活数变化→通知丢弃→teardown 兜底；不改同步行为");
 
                 // ── A. 同类型两个 Lease 真实并发 ─────────────────────────────
                 try
@@ -96,10 +96,56 @@ namespace Diceomancer.Coop.Plugin
                 ProbeRealStateMachineThrow("Combat.Damage", "AdjustDamage");
                 ProbeRealStateMachineThrow("Combat.Damage", "DealDamage");
 
-                Emit("unitask_probe_done", -1, -1, "note=r43 诊断自测完成");
+                // ── D. r44：存活数变化 → 完成通知被丢弃 → 延迟回收 → Scope teardown 兜底 ──────
+                try
+                {
+                    Type workSm2 = ProbeStateMachineType("ProbeYieldAsync");
+                    var s = NewScope("probe", "ProbeScope", null, "r44-deferred-reclaim");
+                    int d1 = NoteUniLeaseBegin("probe.ProbeYieldAsync", "<ProbeYieldAsync>d__", workSm2);
+                    var u1 = ProbeYieldAsync(11, 2);
+                    int d2 = NoteUniLeaseBegin("probe.ProbeYieldAsync", "<ProbeYieldAsync>d__", workSm2);
+                    var u2 = ProbeYieldAsync(12, 8);
+                    BindProbeLeaseScope(d1, s); BindProbeLeaseScope(d2, s);
+                    Emit("unitask_probe_reclaim_start", -1, -1,
+                        "l1=#U" + d1 + " l2=#U" + d2 + " scope=" + ScopeTag(s.Id) +
+                        " note=r44 延迟回收：期望 2 live 第 1 次完成欠账 1/2 不关；再起第 3 个 Lease 使 live 2→3；下一次完成通知被 rebase 丢弃；最终 3 个 Lease 全部滞留到 scope teardown 兜底");
+                    await u1;
+                    int d3 = NoteUniLeaseBegin("probe.ProbeYieldAsync", "<ProbeYieldAsync>d__", workSm2);
+                    var u3 = ProbeYieldAsync(13, 8);
+                    BindProbeLeaseScope(d3, s);
+                    Emit("unitask_probe_reclaim_third_started", -1, -1,
+                        "l3=#U" + d3 + " scope=" + ScopeTag(s.Id) + " note=存活数 2→3（快照仍是 2）");
+                    await u2;
+                    Emit("unitask_probe_reclaim_after_second", -1, -1,
+                        "l2=#U" + d2 + " note=第 2 条完成：live 3 != 快照 2 → rebase 丢弃本次通知；期望此时 3 个 Lease 仍全部存活");
+                    await u3;
+                    Emit("unitask_probe_reclaim_before_fallback", -1, -1,
+                        "l1=#U" + d1 + " l2=#U" + d2 + " l3=#U" + d3 + " scope=" + ScopeTag(s.Id) +
+                        " note=3 条状态机都已完成，但 Lease 仍存活（延迟回收）；下一步由 Scope teardown 兜底");
+                    CloseUniLeasesForScope(s, "probe_scope_teardown");
+                    try { s.Closed = true; _liveScopes.Remove(s); } catch { }
+                    Emit("unitask_probe_reclaim_done", -1, -1,
+                        "scope=" + ScopeTag(s.Id) + " note=r44 兜底后应见 3 条 unilease_end why=probe_scope_teardown fallback=1，随后欠账清零");
+                }
+                catch (Exception ex) { Emit("unitask_probe_error", -1, -1, "phase=D " + ex.GetType().Name + ":" + ex.Message); }
+
+                Emit("unitask_probe_done", -1, -1, "note=r43/r44 诊断自测完成");
             }
             catch (Exception ex) { Emit("unitask_probe_error", -1, -1, "phase=run " + ex.GetType().Name + ":" + ex.Message); }
             finally { _uniProbeDone = true; }
+        }
+
+        /// <summary>r44：把探针 Lease 绑到探针 Scope（仅诊断，用于演示 teardown 兜底回收）。</summary>
+        private static void BindProbeLeaseScope(int leaseId, OpScope scope)
+        {
+            try
+            {
+                for (int i = 0; i < _uniLeases.Count; i++)
+                {
+                    if (_uniLeases[i] != null && _uniLeases[i].Id == leaseId) { _uniLeases[i].Scope = scope; return; }
+                }
+            }
+            catch { }
         }
 
         private static Type ProbeStateMachineType(string methodName)

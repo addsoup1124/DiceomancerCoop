@@ -6,11 +6,12 @@
 - 源码唯一基准：`build\baseline\0.4.6-src\`（不要编旧 `src\`）
 - 游戏 A：`D:\SteamLibrary\steamapps\common\DICEOMANCER`
 - 第二实例 B：`D:\DICEOMANCER_B`（`Diceomancer_Data` / `MonoBleedingEdge` 是 junction，不可删）
-- 当前最新源码构建：`DiceomancerCoop.dll` **933,888 B / SHA256 `96C0878E63AC98C50DBCF8E7C92C7D99A557FE6E3F94B7F0C9F1DC507C227BF5`**（第 43 轮**诊断构建 + UniTask 自测入口**，2027-01-02 22:03:12–22:06:16 验证过、已关闭归档；见 §32；含默认关闭的 `ResolutionTrace` 只读诊断 r43 + 默认关闭的 `DICE_COOP_UNITASK_PROBE=1` 自测入口；**127 tests passed**）
-  - r43 按 GPT 对 r42 的复审（只做三件事，不新增挂点 173 个不变）：**① 欠账模型修正**（`UniTaskLeaseDebtModel` 记录累计时存活数快照 `LiveAtLastNote`；严格 `==` 才批量关闭；存活数变化 → 清账重来（`unilease_debt_rebase`）；欠账 > 存活数 → fail-closed（`unilease_debt_anomaly`）；`Prune` 存活数 != 快照也清）；**② 同类型多 Lease 真实并发**（`ResolutionTrace.UniTaskProbe.cs`，仅 `DICE_COOP_UNITASK_PROBE=1` 时运行一次：自建 `async UniTask<int>` 两实例并发 → 欠账 1/2→2/2、`unilease_end ×2 match=batch_all_done`）；**③ 实际触发 SetException**（自建 `ProbeThrowAsync` 与真实 `Damage.AdjustDamage(null,null,0)` / `DealDamage(null)` → `unilease_terminal:exception`，自建异常 `caught=True`）。单测 127 passed（+28 断言）。
-  - r43 实测（探针版 `AAB65B7D…`，21:53:12–22:02:06，A 开探针 / B 不开）：A `unilease_begin/end` 87/87（探针自建 3 条：completed 2 + exception 1；真实 Damage 状态机 2 条 exception；正常 Damage 82 条全 completed）；B 124/124 全 completed；A `uniPeak=2、uniOverlapEvents=1`（来自探针并发），B `uniPeak=1`；`uniDebtAnomalies=0、uniDebtRebases=0、uniTermHazard=0、uniTermFallback=0`；`unscoped_shared_write` 0/0；choose_session A 8/8、B 7/7；A 状态不一致 2（@#6/#28，`同场座位变化(0,1)→重发敌人全量`，r28–r31 BattleScope 旧账）/ 分叉 0。归档 `build/incoming/fullauto-0.4.6.36-20270102-2153-r43-probe/`。
-  - r43 最终版验证（`96C0878E…`，22:03:12–22:06:16，两端探针均未开）：安装日志 `ResolutionTrace r43`、173 挂点；**0 条 probe 事件**；A win3 `unilease` 53/53、B win3 52/52，全部 `unilease_terminal:completed`；`uniPeak=1、overlap=0、debt=0、anomalies=0、rebases=0`；A `termIgnored=2`、B 0；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。归档 `build/incoming/fullauto-0.4.6.36-20270102-2203-r43-final/`。
-  - r43 未覆盖：真实 Damage 的 `SetException` 只在探针 null 实参路径触发（反射 `TargetInvocationException`），非正常对局真实异常；真实对局同类型多 Lease 并发仍无样本（`uniPeak=1`）；`unilease_debt_rebase/anomaly` 实机计数 0（仅单测）；`FillSections`/Running-at-cleanup/反制/GameOver/ChooseSession 嵌套仍未测。
+- 当前最新源码构建：`DiceomancerCoop.dll` **936,960 B / SHA256 `CFCD0F06DC809D14006E8E71957452B0A4A89C9AE853FC9B1DFE923245A8CFF1`**（第 44 轮**诊断构建 + 延迟回收探针 D**，2027-01-02 22:28:46–22:31:28 验证过、已关闭归档；见 §33；含默认关闭的 `ResolutionTrace` 只读诊断 r44 + 默认关闭的 `DICE_COOP_UNITASK_PROBE=1` 自测入口；**141 tests passed**）
+  - r44 按 GPT 对 r43 的复审（不扩展 UniTask 追踪、不新增挂点 173 个不变）：**① 延迟回收边界**（`UniTaskLeaseDebt.cs` 注释明确「存活数变化丢弃完成通知 → 可能延迟 Lease 回收 → 等 Scope teardown 兜底」的代价；新增 2 组单测 `DroppedCompletionDelaysUntilFallback`、`ExternalCloseThenRemainingCompletes`，+14 断言，127→141）；**② 运行期探针 D**（`ProbeYieldAsync` 2 live 欠账 1/2 → 起第 3 个 Lease live 2→3 → 第 2 次完成 `unilease_debt_rebase liveChanged=1` 通知被丢弃 → 3 条状态机全完成但 Lease 全滞留 → `CloseUniLeasesForScope` 兜底 3 条 `why=probe_scope_teardown fallback=1`）；**③ 生命周期 P1 盘点**（65 归档/136 日志全量聚合：`cleanup_begin/confirmed=141`、`finish_cancelled=73` 有样本；`countered_start`/`finish_keep_running`/`gameover_cleanup`/`cleanup_dropped`/`unknown_removal`/`skipped_invalid` 仍为 0 样本）。
+  - r44 探针实测（`54863734…`，22:18:02–22:22:49，A 开探针 / B 不开）：A `unilease` 64/64（completed 58 + exception 3 + probe_scope_teardown 3）；B 64/64 全 completed；A `uniPeak=3、uniOverlap=3、rebase=1、anomaly=0`；B `uniPeak=1`；A 新增真实清队样本 `cleanup_begin=5`（全 `battle_over_cleanup`，finishes=1 queued=1 running=0）、`finish_cancelled=1`，B `cleanup_begin=5`、`finish_cancelled=5`；`unscoped_shared_write` 0/0；A 状态不一致 1（@#14，本地 4/132 vs 对方 5/132）/ 分叉 0。归档 `build/incoming/fullauto-0.4.6.36-20270102-2218-r44-probe/`。
+  - r44 最终版验证（`CFCD0F06…`，22:28:46–22:31:28，两端探针均未开）：安装日志 `ResolutionTrace r44`、173 挂点；**0 条 probe 事件**；A win3 `unilease` 30/30、B win3 36/36 全 `completed`；`uniPeak=1、overlap=0、debt=0、anomalies=0、rebases=0`；choose_session 8/8 与 8/8；`unscoped_shared_write` 0/0；状态不一致 0/0、分叉 0/0。归档 `...-20270102-2228-r44-final2/`。前一版 `FC8A01D3…` 22:23:57–22:27:18 也跑过（A 49/49、B 52/52、探针 0；A 1 次不一致 @#28 无分叉）。
+  - r44 未覆盖：延迟回收的自然对局样本未出现（`unilease_debt_rebase` 正常对局 0）；同类型并发仅探针；P1 的 Running-at-cleanup/反制/GameOver/`skipped_invalid` 仍零样本；ChooseSession 单层假设未测；BattleScope 旧问题仍在（r44 探针轮 A 1 次不一致）。
+  - 上一个诊断构建（r43）：`96C0878E…`，933,888 B，2027-01-02 22:03–22:06；欠账模型严格 == / 存活数变化清账 / 超额 fail-closed、UniTask 自测入口（并发两 Lease + SetException）；127 tests passed。见 §32 与 findings 第十一次诊断。
   - 上一个诊断构建（r42）：`B3061972…`，925,184 B，2027-01-02 21:29–21:34；UniTask 终态「最内层 async 状态机帧」、`UniTaskLeaseDebt` 纯类 + 20 断言、EnemySync 修复拆出独立分支；`unilease_terminal` A89/89、B73/73。见 §31 与 findings 第十次诊断。
   - 上一个诊断构建（r41）：`C5F4ACF7…`，922,112 B，2027-01-02 21:07–21:12（r41final）；UniTask Lease 真实终态（`SetResult/SetException`）、choose-session 仅由 Submit 结束、来源优先级统一、`FillSections` 兜底；`unilease_terminal` A90/90、B46/46，unscoped 0。见 §30 与 findings 第九次诊断。
   - 上一个诊断构建（r40）：`78695217…`，917,504 B，2027-01-02 20:26–20:45（r40a–r40d 四轮）；async void 同类型重叠 fail-closed + 完成欠账、`Damage.DealDamage/AdjustDamage` 显式 UniTask 因果（token）、`SubmitChangeRNumber` choose-session 父链、`ApplyScalePayload` 二次 HP 广播同步修复（B 6 轮 `baseline_end hpProduced=0`）；r40d `unscoped=0`。见 §29 与 findings 第八次诊断。
@@ -1494,4 +1495,37 @@ eedsTarget?60:50 - cost*10 的保底分，没有按格挡值/预期减伤估值�
 - 真实 Damage 的 `SetException` 只在探针 null 实参路径触发（反射包装 `TargetInvocationException`），不是正常对局中的真实异常；自建异常为探针自身 `InvalidOperationException`。
 - 真实对局同类型多 Lease 并发仍无样本（`uniPeak=1`）；`unilease_debt_rebase` / `unilease_debt_anomaly` 实机计数 0，仅单测覆盖。
 - `FillSections`（`before==null`）、Running-at-cleanup、反制、GameOver 清队、ChooseSession 嵌套仍未测。`EnemySync` 修复分支不变（`sync/enemysync-scaling-fix` @ `b8799ae`）。
+- 仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；zip 仍为 r31。
+
+## 33. 第 44 轮（2027-01-02 22:18–22:31）：延迟回收边界测试与探针 D、生命周期 P1 样本盘点（r44）
+
+> 诊断部分仍默认关闭（`DICE_COOP_RESOLUTION_TRACE=1`）；自测入口 `DICE_COOP_UNITASK_PROBE=1` 默认关闭。**未扩展 UniTask 追踪、未新增挂点（173 个）**。不启动 Ticket、不做正式 ResolutionGroup。
+
+### 33.1 延迟回收边界（GPT 复审 §1）
+- `UniTaskLeaseDebt.cs` 注释新增 r44 段：明确「存活数变化时丢弃当前完成通知 → 可能延迟 Lease 回收；若该通知是剩余 Lease 自己的终态，不会立即 unilease_end，要等 Scope teardown（`CloseUniLeasesForScope` → `fallback=1`）」。取舍：宁可暂时留账，也不猜谁完成。
+- 单测 +2 组 / +14 断言（127 → **141 passed**）：`TestUniTaskDebtDroppedCompletionDelaysUntilFallback`（2→3 触发 rebase 丢弃、后续 1/3、2/3 均不关、teardown 后 Prune 清账、新批次正常）、`TestUniTaskDebtExternalCloseThenRemainingCompletes`（外部关闭 + Prune 清账后剩余 Lease 终态按新批次 live=1 立即收尾）。
+
+### 33.2 探针 D（运行期实测）
+A 开探针：`#S1` 绑定 `#U6/#U7` 两个同类型 Lease → 第 1 条完成欠账 1/2 → 起 `#U8` 使 live 2→3 → 第 2 条完成 `completionDebt=0 liveChanged=1` + `unilease_debt_rebase rebasesTotal=1`（通知丢弃）→ 第 3 条完成欠账 1/3（不关）→ 3 条状态机全完成但 Lease 全滞留 → `CloseUniLeasesForScope(s,"probe_scope_teardown")` 兜底 3 条 `why=probe_scope_teardown fallback=1`，`uniDebtTypes=0`。
+
+### 33.3 实机（探针版 `54863734…`，22:18:02 启动、22:22:49 关闭，A/B 各 5 胜）
+归档 `build/incoming/fullauto-0.4.6.36-20270102-2218-r44-probe/`（A 2,146,938 B `F6B1D5F1…`；B 2,739,681 B `902A0E30…`）：
+- A `unilease` 64/64（completed 58 + exception 3 + probe_scope_teardown 3）；B 64/64 全 completed；A `uniPeak=3、overlap=3、rebase=1、anomaly=0`；B `uniPeak=1`。
+- 新增真实清队样本：A/B `cleanup_begin=5`（全 `battle_over_cleanup`，finishes=1 queued=1 running=0），`finish_cancelled` A1/B5。
+- choose_session 13/13；unscoped 0/0；A 状态不一致 1（@#14，本地 4/132 vs 对方 5/132，前后 `同场座位变化（0,1）→ 重发敌人全量`）/ 分叉 0。
+
+### 33.4 生命周期 P1 盘点（65 归档 / 136 日志 / 73 种事件）
+- 有样本：`cleanup_begin/confirmed=141`、`finish_cancelled=73`、`finish_battleover_resolve=71`、`battle_over_cleanup=4`、`encounter_end_state=113`、`choose_session_begin/end=133/133`。
+- **零样本**：`countered_start`、`finish_keep_running`、`gameover_cleanup`、`cleanup_dropped`、`unknown_removal`、`skipped_invalid`。
+- 结论：Running-at-cleanup、反制、GameOver 清队、`skipped_invalid` 至今无真实对局样本；本轮未为 P1 新增挂点/探针。
+
+### 33.5 最终版验证（`CFCD0F06…`，936,960 B，22:28:46 启动、22:31:28 关闭，两端探针未开）
+- 安装日志 `ResolutionTrace r44 已启用（173 个挂点…）`；0 条 probe 事件；A win3 `unilease` 30/30、B win3 36/36 全 completed；`uniPeak=1、overlap=0、debt=0、anomalies=0、rebases=0`；choose_session 8/8 与 8/8；unscoped 0/0；不一致 0/0、分叉 0/0。归档 `...-20270102-2228-r44-final2/`（A 1,153,959 B `89BEDCB6…`；B 1,392,068 B `708C7AFE…`）。
+- 前一版 `FC8A01D3…`（缺注释，同源码）22:23:57–22:27:18 跑过：A 49/49、B 52/52，探针 0；A 1 次不一致 @#28（P1 批量伤害之后，本地 9/60 vs 对方 5/60）无分叉；归档 `...-20270102-2223-r44-final/`。
+
+### 33.6 未覆盖 / 下一步
+- 延迟回收的自然对局样本未出现（`unilease_debt_rebase` 正常对局 0 次）；探针 D 的 teardown 直接调用真实 `CloseUniLeasesForScope`。
+- 同类型并发仅探针 A/D；类型级 + 欠账，非实例级身份。
+- P1：Running-at-cleanup、反制、GameOver、`skipped_invalid` 仍零样本；ChooseSession 单层假设未测。
+- BattleScope 旧问题仍在（r44 探针轮 A 1 次不一致）；`EnemySync` 修复仍在独立分支 `sync/enemysync-scaling-fix` @ `b8799ae`。
 - 仍不冻结协议边界、不启动 Ticket、不做正式 ResolutionGroup；zip 仍为 r31。

@@ -20,6 +20,12 @@ namespace Diceomancer.Coop.Plugin
     ///   - 欠账数量**超过**存活数时不得批量关闭：记异常（AnomalyCount）并 fail-closed（清账、不关 Lease）。
     ///   - Prune 不再只看存活归零：存活数 != 累计时快照 → 一并清账。
     ///
+    /// r44 明确的代价（GPT 复审要求写入模型边界）：
+    ///   存活数变化时**丢弃当前完成通知**，可能**延迟 Lease 回收**——如果这条通知恰好就是剩余 Lease 自己的终态，
+    ///   它不会立即 unilease_end，而要等 Scope teardown 等后续回收路径（`CloseUniLeasesForScope` → fallback=1）。
+    ///   这是有意的取舍：宁可暂时留账，也不猜"是谁完成了"。该延迟回收路径有单测
+    ///   （TestUniTaskDebtDroppedCompletionDelaysUntilFallback）与运行期探针 D 覆盖。
+    ///
     /// 明确的能力边界：这不是精确的实例生命周期追踪。同类型多 Lease 并发时，谁先完成不可知，
     /// 只有在全部完成后才一起收尾；期间 Lease 仍在（归属仍可继续用栈证明），不会被提前清理。
     /// </summary>
